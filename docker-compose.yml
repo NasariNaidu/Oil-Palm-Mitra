@@ -1,0 +1,49 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: oilpalm-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: oilpalm_db
+      POSTGRES_USER: farm_admin
+      POSTGRES_PASSWORD: farm_password
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U farm_admin -d oilpalm_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+  app:
+    build: .
+    container_name: oilpalm-bot
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      JAVA_TOOL_OPTIONS: "-Xmx384m"
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/oilpalm_db
+      SPRING_DATASOURCE_USERNAME: farm_admin
+      SPRING_DATASOURCE_PASSWORD: farm_password
+      WHATSAPP_TOKEN: ${WHATSAPP_TOKEN}
+      WHATSAPP_PHONE_ID: ${WHATSAPP_PHONE_ID}
+      WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN}
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+  caddy:
+    image: caddy:2-alpine
+    container_name: oilpalm-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - app
+volumes:
+  pg_data:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,21 @@
+server:
+  port: 8080
+spring:
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/oilpalm_db}
+    username: ${SPRING_DATASOURCE_USERNAME:farm_admin}
+    password: ${SPRING_DATASOURCE_PASSWORD:farm_password}
+  jpa:
+    hibernate:
+      ddl-auto: none
+    open-in-view: false
+  flyway:
+    enabled: true
+whatsapp:
+  api-url: https://graph.facebook.com/v21.0
+  token: ${WHATSAPP_TOKEN}
+  phone-number-id: ${WHATSAPP_PHONE_ID}
+  verify-token: ${WHATSAPP_VERIFY_TOKEN:oilpalm_secret_token}
+gemini:
+  api-key: ${GEMINI_API_KEY}
+  model: gemini-3.5-flash-lite

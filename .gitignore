@@ -1,0 +1,6 @@
+.env
+*.bak
+target/
+.mvn/
+*.log
+.DS_Store
