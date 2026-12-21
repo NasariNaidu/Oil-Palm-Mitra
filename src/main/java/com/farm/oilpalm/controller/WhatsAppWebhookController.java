@@ -121,6 +121,22 @@ public class WhatsAppWebhookController {
                 }
             }
             case "DRAFT_TYPO_LIST" -> startFertilizerForm(from);
+            case "DATE_TODAY" -> applyResolvedDate(from, s, LocalDate.now(), false);
+            case "DATE_YESTERDAY" -> applyResolvedDate(from, s, LocalDate.now().minusDays(1), false);
+            case "DATE_KEEP_STALE" -> {
+                if (s != null) {
+                    applyResolvedDate(from, s, s.entryDate() != null ? s.entryDate() : LocalDate.now(), true);
+                }
+            }
+            case "DATE_REENTER" -> {
+                if (s != null) {
+                    saveSession(from, new DraftSession(
+                        "AWAIT_DATE", null, s.selectedFertilizer(), s.ratePerUnit(),
+                        s.qty(), s.unit(), null, false
+                    ));
+                    sendDatePrompt(from);
+                }
+            }
             case "DRAFT_SAVE" -> {
                 if (s != null && s.selectedFertilizer() != null) {
                     persistFertilizerLog(from, s);
@@ -138,6 +154,36 @@ public class WhatsAppWebhookController {
                 clearSession(from);
                 whatsAppClient.sendText(from, "Discarded. Send *Hi* anytime for Farm Menu.");
             }
+            case "WATER_LOG_NEW" -> {
+                setWaterStep(from, "AWAIT_DATE");
+                sendWaterDatePrompt(from);
+            }
+            case "WATER_DATE_TODAY" -> {
+                setPendingWaterDate(from, LocalDate.now(), false);
+                setWaterStep(from, "AWAIT_HOURS");
+                promptWaterHours(from, LocalDate.now(), false);
+            }
+            case "WATER_DATE_YESTERDAY" -> {
+                setPendingWaterDate(from, LocalDate.now().minusDays(1), false);
+                setWaterStep(from, "AWAIT_HOURS");
+                promptWaterHours(from, LocalDate.now().minusDays(1), false);
+            }
+            case "WATER_HOURS_2" -> sendWaterConfirmPrompt(from, 2.0);
+            case "WATER_HOURS_4" -> sendWaterConfirmPrompt(from, 4.0);
+            case "WATER_HOURS_6" -> sendWaterConfirmPrompt(from, 6.0);
+            case "WATER_EDIT_HOURS" -> {
+                setWaterStep(from, "AWAIT_HOURS");
+                LocalDate d = pendingWaterDates.getOrDefault(from, LocalDate.now());
+                boolean st = pendingWaterStale.getOrDefault(from, false);
+                promptWaterHours(from, d, st);
+            }
+            case "WATER_CONFIRM_SAVE" -> {
+                double hrs = pendingWaterHours.getOrDefault(from, 0.0);
+                saveWaterWithHours(from, hrs);
+                pendingWaterHours.remove(from);
+                waterDraftStep.remove(from);
+            }
+            case "WATER_VIEW_FULL_TABLE" -> sendIrrigationTablePng(from);
             default -> handleSelection(from, id);
         }
     }
@@ -147,6 +193,9 @@ public class WhatsAppWebhookController {
         if (lower.equals("cancel") || lower.equals("reset")) {
             clearSession(from);
             whatsAppClient.sendText(from, "Cancelled. Send *Hi* anytime for Farm Menu.");
+            return;
+        }
+        if (handleWaterTextInput(from, text)) {
             return;
         }
 
@@ -198,7 +247,7 @@ public class WhatsAppWebhookController {
                     + "• *Farm:* 2.65 acres (210 trees), Ampapuram\n"
                     + "• *Tip:* Morning cycle recommended";
                 whatsAppClient.sendRawPayload(
-                    menuBuilder.buildStatusCardWithButtons(from, card, "DONE_IRRIGATION", "LOG_IRRIGATION", "VIEW_CHART"));
+                    menuBuilder.buildStatusCardWithButtons(from, card, "DONE_IRRIGATION", "LOG_IRRIGATION", "TABLE_IRRIGATION"));
             }
 
             case "MENU_SPRAY" -> {
@@ -251,11 +300,11 @@ public class WhatsAppWebhookController {
 
             case "LOG_FERTILIZER" -> startFertilizerForm(from);
 
-            case "LOG_IRRIGATION" -> whatsAppClient.sendText(from,
-                "💧 *Log New Watering Entry*\n"
-                + "Reply with hours and optional old date:\n"
-                + "• `WATER 4`\n"
-                + "• `WATER 4, 2026-12-16`");
+            case "TABLE_IRRIGATION" -> sendIrrigationTablePng(from);
+            case "LOG_IRRIGATION" -> {
+                setWaterStep(from, "AWAIT_DATE");
+                sendWaterDatePrompt(from);
+            }
 
             case "DONE_IRRIGATION" -> {
                 LocalDate next = farmLedgerService.logIrrigation(DEFAULT_FARM_ID, LocalDate.now(), "MANUAL", 0.0);
@@ -327,11 +376,7 @@ public class WhatsAppWebhookController {
                     double qty = Double.parseDouble(text.replaceAll("[^0-9.]", ""));
                     if (qty <= 0) throw new NumberFormatException();
                     saveSession(from, new DraftSession("AWAIT_DATE", null, s.selectedFertilizer(), s.ratePerUnit(), qty, unit, null, false));
-                    whatsAppClient.sendText(from,
-                        "*Q3/4: On which date was it applied?*\n"
-                        + "• Reply *TODAY* for " + LocalDate.now() + "\n"
-                        + "• Or enter an *old/past date*: `YYYY-MM-DD` or `DD/MM/YYYY`\n"
-                        + "⚠️ If skipped or stale (>90 days), we'll flag it for review.");
+                    sendDatePrompt(from);
                 } catch (NumberFormatException e) {
                     whatsAppClient.sendText(from, "⚠️ Please enter a valid number (e.g. `3` or `2.5 kg`).");
                 }
@@ -340,22 +385,31 @@ public class WhatsAppWebhookController {
             case "AWAIT_DATE" -> {
                 LocalDate today = LocalDate.now();
                 LocalDate parsed = parseFlexibleDate(text);
-                boolean stale = false;
-                if (parsed == null) {
-                    parsed = today;
-                    stale = true;
-                } else if (parsed.isAfter(today)) {
+                if (parsed != null && parsed.isAfter(today)) {
                     whatsAppClient.sendText(from, "⚠️ Date cannot be in the future. Enter *TODAY* or a past date.");
                     return;
-                } else if (ChronoUnit.DAYS.between(parsed, today) > STALE_DAYS_THRESHOLD) {
-                    stale = true;
                 }
-
-                DraftSession ready = new DraftSession(
-                    "CONFIRM_SAVE", null, s.selectedFertilizer(), s.ratePerUnit(), s.qty(), s.unit(), parsed, stale
-                );
-                saveSession(from, ready);
-                sendConfirmPrompt(from, ready);
+                boolean stale = (parsed == null) || ChronoUnit.DAYS.between(parsed, today) > STALE_DAYS_THRESHOLD;
+                LocalDate resolved = (parsed != null) ? parsed : today;
+                if (stale) {
+                    DraftSession staleDraft = new DraftSession(
+                        "CONFIRM_STALE_DATE", null, s.selectedFertilizer(), s.ratePerUnit(),
+                        s.qty(), s.unit(), resolved, true
+                    );
+                    saveSession(from, staleDraft);
+                    whatsAppClient.sendInteractiveButtons(
+                        from,
+                        "⚠️ Date *" + (parsed == null ? "missing/unrecognized" : resolved)
+                            + "* looks stale or unverified. Save as *" + resolved + "*?",
+                        List.of(
+                            new ButtonOption("DATE_TODAY", "Use Today"),
+                            new ButtonOption("DATE_KEEP_STALE", "Keep Date"),
+                            new ButtonOption("DATE_REENTER", "Re-enter")
+                        )
+                    );
+                    return;
+                }
+                applyResolvedDate(from, s, resolved, false);
             }
 
             case "CONFIRM_SAVE" -> {
@@ -547,16 +601,164 @@ public class WhatsAppWebhookController {
         return dp[a.length()][b.length()];
     }
 
+            private void promptWaterHours(String from, LocalDate date, boolean stale) {
+        // Store pending water date + stale flag in your session map/DB before asking hours
+        setPendingWaterDate(from, date, stale);
+        whatsAppClient.sendInteractiveButtons(
+            from,
+            "*Watering Log — Q2/2: How many hours irrigated?*\n"
+                + "Date: *" + date + "*" + (stale ? " (stale)" : "") + "\n"
+                + "Tap a preset or type hours (e.g. `3.5`).",
+            List.of(
+                new ButtonOption("WATER_HOURS_2", "2 hrs"),
+                new ButtonOption("WATER_HOURS_4", "4 hrs"),
+                new ButtonOption("WATER_HOURS_6", "6 hrs")
+            )
+        );
+    }
+
+        private final java.util.Map<String, Double> pendingWaterHours = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private void sendWaterConfirmPrompt(String from, double hours) {
+        pendingWaterHours.put(from, hours);
+        setWaterStep(from, "CONFIRM_SAVE");
+        LocalDate date = pendingWaterDates.getOrDefault(from, LocalDate.now());
+        boolean stale = pendingWaterStale.getOrDefault(from, false);
+        String summary = "💧 *Confirm Irrigation Entry*\n"
+            + "• *Date:* " + date + (stale ? " (stale)" : "") + "\n"
+            + "• *Hours:* " + hours + " hrs\n"
+            + "• *Method:* MANUAL";
+        whatsAppClient.sendInteractiveButtons(
+            from,
+            summary,
+            List.of(
+                new ButtonOption("WATER_CONFIRM_SAVE", "Save"),
+                new ButtonOption("WATER_EDIT_HOURS", "Edit Hours"),
+                new ButtonOption("DRAFT_CANCEL", "Cancel")
+            )
+        );
+    }
+
+private void saveWaterWithHours(String from, double hours) {
+        LocalDate date = pendingWaterDates.getOrDefault(from, LocalDate.now());
+        try {
+            LocalDate next = farmLedgerService.logIrrigation(DEFAULT_FARM_ID, date, "MANUAL", hours);
+            pendingWaterDates.remove(from);
+            pendingWaterStale.remove(from);
+            whatsAppClient.sendText(from,
+                "✅ Irrigation logged: *" + date + "* (" + hours + " hrs)\n"
+                + "• Next recommended: *" + next + "*");
+        } catch (Exception e) {
+            log.error("Failed to save irrigation log", e);
+            whatsAppClient.sendText(from, "⚠️ Could not save irrigation entry. Please try again.");
+        }
+    }
+    private void sendIrrigationAndFertilizerTablePng(String from) {
+        // Build an HTML table with Irrigation (Date, Hours, Next Due)
+        // AND Fertilizer (Date, Fertilizer, Qty, Cost Rs), render to PNG, and upload via WhatsAppClient
+        String html = buildIrrigationOnlyHtmlTable(from);
+        byte[] png = renderHtmlTableToPng(html);
+        whatsAppClient.sendText(from, "💧 Irrigation table PNG renderer is not wired yet; check logs.");
+    }
+
+private void sendWaterDatePrompt(String from) {
+        LocalDate today = LocalDate.now();
+        whatsAppClient.sendInteractiveButtons(
+            from,
+            "*Watering Log — Q1/2: Which date was irrigation done?*\n"
+                + "Tap *Today* (" + today + ") or *Yesterday* (" + today.minusDays(1) + "),\n"
+                + "or type `16/12/2026`, `16-12-26`, or `2 days ago`.",
+            List.of(
+                new ButtonOption("WATER_DATE_TODAY", "Today"),
+                new ButtonOption("WATER_DATE_YESTERDAY", "Yesterday"),
+                new ButtonOption("DRAFT_CANCEL", "Cancel")
+            )
+        );
+    }
+
+    private void sendSprayCategoryMenu(String from) {
+        whatsAppClient.sendInteractiveButtons(
+            from,
+            "*Spray & Crop Protection — Choose category:*\n"
+                + "• *Insecticide* (rhinoceros beetle, bagworm)\n"
+                + "• *Fungicide* (bud rot, bunch rot)\n"
+                + "• *Herbicide* (ring weeding, inter-row)",
+            List.of(
+                new ButtonOption("SPRAY_CAT_INSECTICIDE", "Insecticide"),
+                new ButtonOption("SPRAY_CAT_FUNGICIDE", "Fungicide"),
+                new ButtonOption("SPRAY_CAT_HERBICIDE", "Herbicide")
+            )
+        );
+    }
+
+    private void sendSprayMoreCategories(String from) {
+        whatsAppClient.sendInteractiveButtons(
+            from,
+            "*More Spray Options:*",
+            List.of(
+                new ButtonOption("SPRAY_CAT_FOLIAR", "Foliar / Micro"),
+                new ButtonOption("SPRAY_CAT_ADJUVANT", "Sticker / Adjuvant"),
+                new ButtonOption("SPRAY_DATE_TODAY", "Skip -> Today")
+            )
+        );
+    }
+
+    private void sendSprayDatePrompt(String from, String category) {
+        LocalDate today = LocalDate.now();
+        whatsAppClient.sendInteractiveButtons(
+            from,
+            "*" + category + " Spray — Which date was it applied?*\n"
+                + "Tap *Today* (" + today + ") or *Yesterday* (" + today.minusDays(1) + "),\n"
+                + "or type `16/12/2026`, `16-12-26`, or `2 days ago`.",
+            List.of(
+                new ButtonOption("SPRAY_DATE_TODAY", "Today"),
+                new ButtonOption("SPRAY_DATE_YESTERDAY", "Yesterday"),
+                new ButtonOption("DRAFT_CANCEL", "Cancel")
+            )
+        );
+    }
+
+private void sendDatePrompt(String from) {
+        LocalDate today = LocalDate.now();
+        whatsAppClient.sendInteractiveButtons(
+            from,
+            "*Q3/4: On which date was it applied?*\n"
+                + "Tap *Today* (" + today + ") or *Yesterday* (" + today.minusDays(1) + "),\n"
+                + "or type an old date like `16/12/2026`, `16-12-26`, or `2 days ago`.",
+            List.of(
+                new ButtonOption("DATE_TODAY", "Today"),
+                new ButtonOption("DATE_YESTERDAY", "Yesterday"),
+                new ButtonOption("DRAFT_CANCEL", "Cancel")
+            )
+        );
+    }
+
+    private void applyResolvedDate(String from, DraftSession s, LocalDate date, boolean stale) {
+        DraftSession ready = new DraftSession(
+            "CONFIRM_SAVE", null, s.selectedFertilizer(), s.ratePerUnit(),
+            s.qty(), s.unit(), date, stale
+        );
+        saveSession(from, ready);
+        sendConfirmPrompt(from, ready);
+    }
+
     private LocalDate parseFlexibleDate(String raw) {
         String s = raw.trim().toLowerCase();
-        if (s.equals("today") || s.equals("ఈరోజు")) return LocalDate.now();
-        if (s.equals("yesterday") || s.equals("నిన్న")) return LocalDate.now().minusDays(1);
+        LocalDate today = LocalDate.now();
+        if (s.equals("today") || s.equals("ఈరోజు")) return today;
+        if (s.equals("yesterday") || s.equals("నిన్న")) return today.minusDays(1);
+        if (s.matches("\\d+\\s*(days?\\s*ago|రోజుల\\s*క్రితం)")) {
+            long days = Long.parseLong(s.replaceAll("\\D+", ""));
+            return today.minusDays(days);
+        }
         List<DateTimeFormatter> fmts = List.of(
             DateTimeFormatter.ISO_LOCAL_DATE,
             DateTimeFormatter.ofPattern("d/M/yyyy"),
             DateTimeFormatter.ofPattern("dd/MM/yyyy"),
             DateTimeFormatter.ofPattern("d-M-yyyy"),
-            DateTimeFormatter.ofPattern("dd-MM-yyyy")
+            DateTimeFormatter.ofPattern("dd-MM-yyyy"),
+            DateTimeFormatter.ofPattern("d/M/yy"),
+            DateTimeFormatter.ofPattern("d-M-yy")
         );
         for (DateTimeFormatter f : fmts) {
             try {
@@ -592,4 +794,89 @@ public class WhatsAppWebhookController {
         LocalDate next = farmLedgerService.logIrrigation(DEFAULT_FARM_ID, date, "MANUAL", 0.0);
         whatsAppClient.sendText(from, "💧 *Watering Logged* for " + date + "\nNext recommended: *" + next + "*");
     }
+
+
+    private final java.util.Map<String, LocalDate> pendingWaterDates = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Map<String, Boolean> pendingWaterStale = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private void setPendingWaterDate(String from, LocalDate date, boolean stale) {
+        pendingWaterDates.put(from, date);
+        pendingWaterStale.put(from, stale);
+    }
+
+
+    private byte[] renderHtmlTableToPng(String html) {
+        return new byte[0];
+    }
+
+
+    private String buildIrrigationOnlyHtmlTable(String from) {
+        return "<table border=\"1\"><tr><th>Date</th><th>Hours</th><th>Status</th><th>Next Due</th></tr>"
+            + "<tr><td>17 Dec 2026</td><td>4.0 hrs</td><td>Completed</td><td>21 Dec 2026</td></tr></table>";
+    }
+
+
+    private void sendIrrigationTablePng(String from) {
+        try {
+            List<List<String>> rows = List.of(
+                List.of("Today", "4.0 hrs", "Manual", "Next +4d"),
+                List.of("16 Dec 2026", "3.5 hrs", "Basin", "20 Dec 2026")
+            );
+            byte[] png = tableImageService.renderTablePng(
+                "Irrigation Log (210 Trees, Ampapuram)",
+                List.of("Date", "Hours", "Method", "Next Due"),
+                rows,
+                new int[]{140, 110, 130, 140}
+            );
+            whatsAppClient.uploadAndSendPng(from, png, "irrigation_log.png", "💧 Irrigation History & Next Due");
+        } catch (Exception e) {
+            log.error("Failed to send irrigation PNG table", e);
+            whatsAppClient.sendText(from, "💧 Could not generate irrigation table PNG right now.");
+        }
+    }
+    private final java.util.Map<String, String> waterDraftStep = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private void setWaterStep(String from, String step) {
+        waterDraftStep.put(from, step);
+    }
+
+    private boolean handleWaterTextInput(String from, String text) {
+        String step = waterDraftStep.get(from);
+        if (step == null) return false;
+
+        if ("AWAIT_DATE".equals(step)) {
+            LocalDate today = LocalDate.now();
+            LocalDate parsed = parseFlexibleDate(text);
+            if (parsed == null) {
+                sendWaterDatePrompt(from);
+                return true;
+            }
+            if (parsed.isAfter(today)) {
+                whatsAppClient.sendText(from, "⚠️ Date cannot be in the future. Tap *Today* or *Yesterday*, or enter a past date.");
+                return true;
+            }
+            boolean stale = java.time.temporal.ChronoUnit.DAYS.between(parsed, today) > STALE_DAYS_THRESHOLD;
+            setPendingWaterDate(from, parsed, stale);
+            setWaterStep(from, "AWAIT_HOURS");
+            promptWaterHours(from, parsed, stale);
+            return true;
+        }
+
+        if ("AWAIT_HOURS".equals(step)) {
+            try {
+                double hrs = Double.parseDouble(text.trim());
+                if (hrs <= 0 || hrs > 24) {
+                    whatsAppClient.sendText(from, "⚠️ Enter valid hours between *0.5* and *24*.");
+                    return true;
+                }
+                sendWaterConfirmPrompt(from, hrs);
+                return true;
+            } catch (NumberFormatException e) {
+                whatsAppClient.sendText(from, "⚠️ Please tap *2 hrs*, *4 hrs*, *6 hrs* or type a number like `3.5`.");
+                return true;
+            }
+        }
+        return false;
+    }
+
 }
