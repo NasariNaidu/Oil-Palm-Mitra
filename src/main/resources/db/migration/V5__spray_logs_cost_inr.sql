@@ -1,0 +1,1 @@
+ALTER TABLE spray_logs ADD COLUMN IF NOT EXISTS cost_inr DECIMAL(10,2);
