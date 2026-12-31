@@ -18,6 +18,25 @@ public class TableImageService {
     public byte[] renderTablePng(
             String title, List<String> headers, List<List<String>> rows, int[] colWidths)
             throws IOException {
+        return renderTablePng(
+                title,
+                headers,
+                rows,
+                colWidths,
+                new Color(27, 94, 32),
+                new Color(220, 237, 200),
+                new Color(241, 248, 233));
+    }
+
+    public byte[] renderTablePng(
+            String title,
+            List<String> headers,
+            List<List<String>> rows,
+            int[] colWidths,
+            Color bannerColor,
+            Color colHeaderBg,
+            Color altRowBg)
+            throws IOException {
         int padding = 24;
         int headerHeight = 56;
         int colHeaderHeight = 42;
@@ -34,21 +53,22 @@ public class TableImageService {
         Graphics2D g = image.createGraphics();
         g.setRenderingHint(
             RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
-        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setRenderingHint(
+            RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
 
         g.setColor(new Color(248, 250, 248));
         g.fillRect(0, 0, width, height);
 
-        g.setColor(new Color(27, 94, 32));
+        g.setColor(bannerColor);
         g.fillRoundRect(padding, padding, tableWidth, headerHeight, 10, 10);
         g.setColor(Color.WHITE);
         g.setFont(new Font("DejaVu Sans", Font.BOLD, 20));
         g.drawString(title, padding + 16, padding + 35);
 
         int y = padding + headerHeight + 4;
-        g.setColor(new Color(220, 237, 200));
+        g.setColor(colHeaderBg);
         g.fillRect(padding, y, tableWidth, colHeaderHeight);
-        g.setColor(new Color(27, 94, 32));
+        g.setColor(bannerColor.darker());
         g.setFont(new Font("DejaVu Sans", Font.BOLD, 14));
 
         int x = padding;
@@ -60,7 +80,7 @@ public class TableImageService {
         y += colHeaderHeight;
         g.setFont(new Font("DejaVu Sans", Font.PLAIN, 14));
         for (int r = 0; r < rows.size(); r++) {
-            g.setColor(r % 2 == 0 ? Color.WHITE : new Color(241, 248, 233));
+            g.setColor(r % 2 == 0 ? Color.WHITE : altRowBg);
             g.fillRect(padding, y, tableWidth, rowHeight);
 
             g.setColor(new Color(200, 215, 200));

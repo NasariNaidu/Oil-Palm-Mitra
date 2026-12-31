@@ -1,10 +1,13 @@
 package com.farm.oilpalm.controller;
 
+
+import com.farm.oilpalm.repository.FieldObservationRepository;
 import com.farm.oilpalm.service.FarmLedgerService;
 import com.farm.oilpalm.service.TableImageService;
 import com.farm.oilpalm.service.WhatsAppClient;
 import com.farm.oilpalm.service.WhatsAppClient.ButtonOption;
 import com.farm.oilpalm.service.WhatsAppMenuBuilder;
+import com.farm.oilpalm.service.MessageService;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.sql.Date;
 import java.time.LocalDate;
@@ -29,6 +32,11 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 @RequestMapping("/api/webhook/whatsapp")
 public class WhatsAppWebhookController {
+    @org.springframework.beans.factory.annotation.Autowired
+    private FieldObservationRepository fieldObservationRepository;
+
+    private final java.util.Map<String, HarvestDraft> harvestDrafts = new java.util.concurrent.ConcurrentHashMap<>();
+
     private static final Logger log = LoggerFactory.getLogger(WhatsAppWebhookController.class);
     private static final Long DEFAULT_FARM_ID = 1L;
     private static final long STALE_DAYS_THRESHOLD = 90L;
@@ -49,6 +57,7 @@ public class WhatsAppWebhookController {
 
     private final WhatsAppClient whatsAppClient;
     private final WhatsAppMenuBuilder menuBuilder;
+    private final MessageService messageService;
     private final TableImageService tableImageService;
     private final FarmLedgerService farmLedgerService;
     private final JdbcTemplate jdbcTemplate;
@@ -58,9 +67,11 @@ public class WhatsAppWebhookController {
             WhatsAppMenuBuilder menuBuilder,
             TableImageService tableImageService,
             FarmLedgerService farmLedgerService,
-            JdbcTemplate jdbcTemplate) {
+            JdbcTemplate jdbcTemplate,
+            MessageService messageService) {
         this.whatsAppClient = whatsAppClient;
         this.menuBuilder = menuBuilder;
+        this.messageService = messageService;
         this.tableImageService = tableImageService;
         this.farmLedgerService = farmLedgerService;
         this.jdbcTemplate = jdbcTemplate;
@@ -93,6 +104,7 @@ public class WhatsAppWebhookController {
                 String iType = interactive.path("type").asText();
                 if ("list_reply".equals(iType)) {
                     clearSession(from);
+            harvestDrafts.remove(from);
                     handleSelection(from, interactive.path("list_reply").path("id").asText());
                 } else if ("button_reply".equals(iType)) {
                     handleButtonReply(from, interactive.path("button_reply").path("id").asText());
@@ -109,6 +121,28 @@ public class WhatsAppWebhookController {
     private void handleButtonReply(String from, String id) throws Exception {
         DraftSession s = loadSession(from);
         switch (id) {
+            case "HARVEST_RATE_SKIP" -> {
+                var d = harvestDrafts.get(from);
+                if (d != null) {
+                    var updated = d.withRate(0.0).withStep("AWAIT_DATE");
+                    harvestDrafts.put(from, updated);
+                    sendHarvestDateButtons(from, updated);
+                }
+            }
+            case "HARVEST_DATE_TODAY" -> {
+                var d = harvestDrafts.get(from);
+                if (d != null) sendHarvestConfirmPrompt(from, d.withDate(java.time.LocalDate.now().toString()));
+            }
+            case "HARVEST_DATE_YESTERDAY" -> {
+                var d = harvestDrafts.get(from);
+                if (d != null) sendHarvestConfirmPrompt(from, d.withDate(java.time.LocalDate.now().minusDays(1).toString()));
+            }
+            case "HARVEST_CONFIRM_SAVE" -> {
+                var d = harvestDrafts.get(from);
+                if (d != null) finalizeHarvestDraft(from, d);
+            }
+            case "HARVEST_CONFIRM_RESTART" -> startHarvestLog(from);
+            case "HARVEST_CANCEL" -> { harvestDrafts.remove(from); clearSession(from); sendCancelledAndMenu(from, tr(from, msg(from, "msg.harvest.cancelled"), "❌ కోత నమోదు రద్దు చేయబడింది.")); }
             case "DRAFT_TYPO_YES" -> {
                 if (s != null && s.pendingFertilizer() != null) {
                     DraftSession next = new DraftSession(
@@ -117,7 +151,7 @@ public class WhatsAppWebhookController {
                     saveSession(from, next);
                     whatsAppClient.sendText(from,
                         "✅ Confirmed: *" + next.selectedFertilizer() + "*\n"
-                        + "*Q2/4: How many bags or kg?* (e.g. `3` or `2.5 kg`)");
+                        + msg(from, "msg.fert.q.qty"));
                 }
             }
             case "DRAFT_TYPO_LIST" -> startFertilizerForm(from);
@@ -147,13 +181,10 @@ public class WhatsAppWebhookController {
                     saveSession(from, new DraftSession(
                         "AWAIT_QTY", null, s.selectedFertilizer(), s.ratePerUnit(), 0, s.unit(), s.entryDate(), s.dateIsStale()
                     ));
-                    whatsAppClient.sendText(from, "*Q2/4: Enter updated quantity* (e.g. `3` or `2.5 kg`):");
+                    whatsAppClient.sendText(from, msg(from, "msg.fert.q.qty.update"));
                 }
             }
-            case "DRAFT_CANCEL" -> {
-                clearSession(from);
-                whatsAppClient.sendText(from, "Discarded. Send *Hi* anytime for Farm Menu.");
-            }
+            case "DRAFT_CANCEL" -> cancelFertilizerFlow(from);
             case "WATER_LOG_NEW" -> {
                 setWaterStep(from, "AWAIT_DATE");
                 sendWaterDatePrompt(from);
@@ -182,19 +213,33 @@ public class WhatsAppWebhookController {
                 saveWaterWithHours(from, hrs);
                 pendingWaterHours.remove(from);
                 waterDraftStep.remove(from);
+                whatsAppClient.sendText(from, tr(from, msg(from, "msg.water.saved"), "✅ నీటిపారుదల నమోదు సేవ్ చేయబడింది."));
             }
             case "WATER_VIEW_FULL_TABLE" -> sendIrrigationTablePng(from);
+            case "LANG_MENU" -> sendLanguagePrompt(from);
+            case "LANG_EN" -> { setLang(from, "en"); whatsAppClient.sendText(from, msg(from, "msg.lang.set.en")); whatsAppClient.sendRawPayload(menuBuilder.buildMainMenuList(from, getLang(from))); }
+            case "LANG_TE" -> { setLang(from, "te"); whatsAppClient.sendText(from, "\u0c2d\u0c3e\u0c37 \u0c24\u0c46\u0c32\u0c41\u0c17\u0c41\u0c17\u0c3e \u0c2e\u0c3e\u0c30\u0c4d\u0c1a\u0c2c\u0c21\u0c3f\u0c02\u0c26\u0c3f."); whatsAppClient.sendRawPayload(menuBuilder.buildMainMenuList(from, getLang(from))); }
+            case "WATER_CANCEL" -> { clearSession(from); waterDraftStep.remove(from); pendingWaterHours.remove(from); sendCancelledAndMenu(from, tr(from, msg(from, "msg.water.cancelled"), "❌ నీటిపారుదల నమోదు రద్దు చేయబడింది.")); }
+            case "WATER_SKIP" -> sendWaterConfirmPrompt(from, 0.0);
             default -> handleSelection(from, id);
         }
     }
 
     private void handleText(String from, String text) {
         String lower = text.toLowerCase();
+        if (lower.equals("lang") || lower.equals("language") || lower.equals("\u0c2d\u0c3e\u0c37")) { sendLanguagePrompt(from); return; }
+        if (lower.equals("hi") || lower.equals("hello") || lower.equals("start")) { sendLanguagePrompt(from); return; }
+        if (lower.equals("menu")) { whatsAppClient.sendRawPayload(menuBuilder.buildMainMenuList(from, getLang(from))); return; }
         if (lower.equals("cancel") || lower.equals("reset")) {
             clearSession(from);
-            whatsAppClient.sendText(from, "Cancelled. Send *Hi* anytime for Farm Menu.");
+            sprayDrafts.remove(from);
+            harvestDrafts.remove(from);
+            whatsAppClient.sendRawPayload(menuBuilder.buildMainMenuList(from, getLang(from)));
             return;
         }
+
+        if (handleSprayDraftText(from, text)) return;
+        if (handleHarvestDraftText(from, text)) return;
         if (handleWaterTextInput(from, text)) {
             return;
         }
@@ -207,7 +252,7 @@ public class WhatsAppWebhookController {
 
         if (lower.equals("hi") || lower.equals("hello") || lower.equals("menu")
                 || lower.equals("status") || text.contains("నమస్కారం")) {
-            whatsAppClient.sendRawPayload(menuBuilder.buildMainMenuList(from));
+            whatsAppClient.sendRawPayload(menuBuilder.buildMainMenuList(from, getLang(from)));
             return;
         }
         if (text.contains("తోట లెక్క")) {
@@ -222,7 +267,7 @@ public class WhatsAppWebhookController {
             handleManualWaterLog(from, text.replaceFirst("(?i)^water\\s*", "").trim());
             return;
         }
-        whatsAppClient.sendRawPayload(menuBuilder.buildMainMenuList(from));
+        whatsAppClient.sendRawPayload(menuBuilder.buildMainMenuList(from, getLang(from)));
     }
 
     private void handleSelection(String from, String id) throws Exception {
@@ -233,32 +278,38 @@ public class WhatsAppWebhookController {
                 LocalDate lastMgSo4 = LocalDate.of(2026, 12, 16);
                 LocalDate nextDue = lastMgSo4.plusDays(20);
                 long daysLeft = ChronoUnit.DAYS.between(LocalDate.now(), nextDue);
-                String card = "🌱 *Fertilizer Status*\n"
+                String card = tr(from, "🌱 *Fertilizer Status*\n", "🌱 *ఎరువుల స్థితి*\n")
                     + "• *Last Applied:* 16 Dec 2026 — Magnesium (MgSO4) (2 bags = 476g/plant)\n"
                     + "• *Next Due:* 05 Jan 2027 — 3 bags Potash (MOP) + 2.5 bags Urea (Urea) + 3.5 kg Potassium Humate\n"
                     + "• *Status:* " + (daysLeft > 0 ? "Upcoming in " + daysLeft + " days" : "Due now!");
                 whatsAppClient.sendRawPayload(
-                    menuBuilder.buildStatusCardWithButtons(from, card, "DONE_FERTILIZER", "LOG_FERTILIZER", "TABLE_EXPENSE"));
+                    buildHarvestButtons(
+                    from,
+                    card,
+                    java.util.List.of(
+                        java.util.Map.of("id", "LOG_FERTILIZER", "title", tr(from, "Log New Entry", "కొత్త నమోదు")),
+                        java.util.Map.of("id", "TABLE_EXPENSE", "title", msg(from, "btn.fert.history"))
+                    )
+                ));
             }
 
             case "MENU_IRRIGATION" -> {
-                String card = "💧 *Watering Schedule*\n"
+                String card = tr(from, "💧 *Watering Schedule*\n", "💧 *నీటిపారుదల షెడ్యూల్*\n")
                     + "• *Soil:* Black Soil (Basin/Flood)\n"
                     + "• *Farm:* 2.65 acres (210 trees), Ampapuram\n"
                     + "• *Tip:* Morning cycle recommended";
                 whatsAppClient.sendRawPayload(
-                    menuBuilder.buildStatusCardWithButtons(from, card, "DONE_IRRIGATION", "LOG_IRRIGATION", "TABLE_IRRIGATION"));
+                    buildHarvestButtons(
+                    from,
+                    card,
+                    java.util.List.of(
+                        java.util.Map.of("id", "LOG_IRRIGATION", "title", tr(from, "Log New Entry", "కొత్త నమోదు")),
+                        java.util.Map.of("id", "TABLE_IRRIGATION", "title", msg(from, "btn.water.history"))
+                    )
+                ));
             }
 
-            case "MENU_SPRAY" -> {
-                byte[] png = tableImageService.renderTablePng(
-                    "Spray & Insecticide Log (210 Trees)",
-                    List.of("Date", "Chemical / Dose", "Target Pest"),
-                    List.of(List.of("No entries yet", "Log first spray", "-")),
-                    new int[]{140, 250, 180}
-                );
-                whatsAppClient.uploadAndSendPng(from, png, "spray_log.png", "🐛 Spray & Insecticide Log");
-            }
+            case "MENU_SPRAY" -> sendSprayCategoryButtons(from);
 
             case "MENU_EXPENSE", "TABLE_EXPENSE" -> {
                 Map<String, Double> rates = loadRates();
@@ -277,10 +328,33 @@ public class WhatsAppWebhookController {
                 rows.add(List.of("05 Jan 2027", "Potash (MOP)", "3 bags", String.format("Rs. %.0f", nextMopCost)));
                 rows.add(List.of("05 Jan 2027", "Urea (Urea)", "2.5 bags", String.format("Rs. %.0f", nextUreaCost)));
                 rows.add(List.of("05 Jan 2027", "Potassium Humate", "3.5 kg", String.format("Rs. %.0f", nextHumateCost)));
-                rows.add(List.of("TOTAL", "All Splits", "-", String.format("Rs. %.0f", totalCost)));
+                double sprayTotal = 0.0;
+                try {
+                    var sprayCostRows = jdbcTemplate.queryForList(
+                        "SELECT COALESCE(TO_CHAR(applied_date, 'DD Mon YYYY'), '-') AS d, "
+                            + "COALESCE(chemical_name, 'Spray') AS item, "
+                            + "COALESCE(dose, '-') AS qty, "
+                            + "COALESCE(cost_inr, 0) AS cost_inr "
+                            + "FROM spray_logs ORDER BY applied_date DESC, id DESC LIMIT 10"
+                    );
+                    for (var sr : sprayCostRows) {
+                        double c = ((Number) sr.get("cost_inr")).doubleValue();
+                        sprayTotal += c;
+                        rows.add(List.of(
+                            String.valueOf(sr.get("d")),
+                            "Spray: " + sr.get("item"),
+                            String.valueOf(sr.get("qty")),
+                            String.format("Rs. %.0f", c)
+                        ));
+                    }
+                } catch (Exception ex) {
+                    log.warn("expense ledger spray_logs query fallback: {}", ex.getMessage());
+                }
+                totalCost += sprayTotal;
+                rows.add(List.of("TOTAL", "All Splits + Spray", "-", String.format("Rs. %.0f", totalCost)));
 
                 byte[] png = tableImageService.renderTablePng(
-                    "Fertilizer Expense Ledger (210 Trees)",
+                    "Fertilizer History (210 Trees, Ampapuram)",
                     List.of("Date", "Fertilizer", "Qty", "Cost (Rs.)"),
                     rows,
                     new int[]{130, 210, 110, 120}
@@ -289,18 +363,85 @@ public class WhatsAppWebhookController {
             }
 
             case "MENU_HARVEST" -> {
+                var obsList = fieldObservationRepository.findByFarmIdOrderByObservedDateDesc(DEFAULT_FARM_ID);
+                var harvestObs = obsList.stream()
+                    .filter(o -> "HARVEST".equalsIgnoreCase(o.getObservationType()) && o.getHarvestTons() != null)
+                    .limit(15)
+                    .toList();
+
+                double totalTons = 0.0;
+                double totalRev = 0.0;
+                List<List<String>> rows = new java.util.ArrayList<>();
+
+                for (var o : harvestObs) {
+                    double tons = o.getHarvestTons();
+                    double rate = 0.0;
+                    if (o.getRawInput() != null && o.getRawInput().startsWith("rate=")) {
+                        try {
+                            rate = Double.parseDouble(o.getRawInput().substring(5).split(",")[0].trim());
+                        } catch (Exception ignored) {
+                            rate = 0.0;
+                        }
+                    }
+                    double rev = tons * rate;
+                    totalTons += tons;
+                    totalRev += rev;
+                    rows.add(List.of(
+                        String.valueOf(o.getObservedDate()),
+                        String.format(java.util.Locale.US, "%.2f", tons),
+                        rate > 0 ? String.format(java.util.Locale.US, "%.0f", rate) : "-",
+                        rev > 0 ? String.format(java.util.Locale.US, "%.0f", rev) : "-"
+                    ));
+                }
+
+                if (rows.isEmpty()) {
+                    rows.add(List.of("-", "No entries", "-", "-"));
+                } else {
+                    rows.add(List.of(
+                        "TOTAL",
+                        String.format(java.util.Locale.US, "%.2f", totalTons),
+                        "-",
+                        totalRev > 0 ? String.format(java.util.Locale.US, "%.0f", totalRev) : "-"
+                    ));
+                }
+
                 byte[] png = tableImageService.renderTablePng(
-                    "Harvest & Revenue Summary",
+                    "Harvest Revenue & Summary",
                     List.of("Date", "Weight (T)", "Rate/T", "Revenue (Rs.)"),
-                    List.of(List.of("Patanjali (2km)", "-", "-", "Ready to log")),
-                    new int[]{160, 130, 120, 150}
+                    rows,
+                    new int[]{140, 120, 120, 160},
+                    new java.awt.Color(27, 94, 32), new java.awt.Color(220, 237, 200), new java.awt.Color(241, 248, 233)
                 );
-                whatsAppClient.uploadAndSendPng(from, png, "harvest_revenue.png", "🌴 Harvest & Revenue Summary");
+                whatsAppClient.uploadAndSendPng(from, png, "harvest_revenue.png", "🌴 Harvest Revenue & Summary");
             }
 
-            case "LOG_FERTILIZER" -> startFertilizerForm(from);
+            
+            case "MENU_HARVEST_TRACKER" -> whatsAppClient.sendRawPayload(buildHarvestButtons(
+                from,
+                "🌴 *Harvest Tracker*\nChoose an action:",
+                java.util.List.of(
+                    java.util.Map.of("id", "TABLE_HARVEST", "title", msg(from, "btn.harvest.history")),
+                    java.util.Map.of("id", "LOG_HARVEST", "title", tr(from, "Log New Entry", "కొత్త నమోదు"))
+                )
+            ));
+            case "LOG_HARVEST" -> startHarvestLog(from);
+            case "TABLE_HARVEST" -> sendHarvestHistoryPng(from);case "FERT_CANCEL" -> cancelFertilizerFlow(from); case "LOG_FERTILIZER" -> startFertilizerForm(from);
 
             case "TABLE_IRRIGATION" -> sendIrrigationTablePng(from);
+            case "TABLE_SPRAY" -> sendSprayTablePng(from);
+            case "TABLE_ALL" -> sendAllLogsTablePng(from);
+            case "SPRAY_EXPENSE_SKIP" -> { var d = sprayDrafts.get(from); if (d != null) { var updated = d.withExpense(0.0).withStep("AWAIT_DATE"); sprayDrafts.put(from, updated); sendSprayDateButtons(from, updated.category(), updated.product(), updated.dosage()); } }
+            case "SPRAY_DATE_TODAY" -> { var d = sprayDrafts.get(from); if (d != null) sendSprayConfirmPrompt(from, d.withDate(java.time.LocalDate.now().toString())); }
+            case "SPRAY_DATE_YESTERDAY" -> { var d = sprayDrafts.get(from); if (d != null) sendSprayConfirmPrompt(from, d.withDate(java.time.LocalDate.now().minusDays(1).toString())); }
+            case "SPRAY_CONFIRM_SAVE" -> { var d = sprayDrafts.get(from); if (d != null) finalizeSprayDraft(from, d); }
+            case "SPRAY_CONFIRM_RESTART" -> { var d = sprayDrafts.get(from); if (d != null) startSprayCategoryLog(from, d.category()); else sendSprayCategoryButtons(from); }
+            case "SPRAY_CANCEL" -> { sprayDrafts.remove(from); clearSession(from); sendCancelledAndMenu(from, msg(from, "msg.spray.cancelled")); }
+            case "SPRAY_MORE_CATS" -> sendSprayMoreCategoryButtons(from);
+            case "SPRAY_CAT_INSECTICIDE" -> startSprayCategoryLog(from, "INSECTICIDE");
+            case "SPRAY_CAT_FUNGICIDE" -> startSprayCategoryLog(from, "FUNGICIDE");
+            case "SPRAY_CAT_HERBICIDE" -> startSprayCategoryLog(from, "HERBICIDE");
+            case "SPRAY_CAT_FOLIAR" -> startSprayCategoryLog(from, "FOLIAR_MICRO");
+            case "SPRAY_CAT_ADJUVANT" -> startSprayCategoryLog(from, "ADJUVANT");
             case "LOG_IRRIGATION" -> {
                 setWaterStep(from, "AWAIT_DATE");
                 sendWaterDatePrompt(from);
@@ -316,8 +457,64 @@ public class WhatsAppWebhookController {
                 whatsAppClient.sendText(from, reply != null && !reply.isBlank() ? reply : "✅ Fertilizer marked done today!");
             }
 
-            default -> whatsAppClient.sendRawPayload(menuBuilder.buildMainMenuList(from));
+            default -> whatsAppClient.sendRawPayload(menuBuilder.buildMainMenuList(from, getLang(from)));
         }
+    }
+
+    private final java.util.Map<String, String> userLangs = new java.util.concurrent.ConcurrentHashMap<>();
+    private boolean hasSavedLang(String phone) {
+        if (userLangs.containsKey(phone)) return true;
+        try {
+            Integer c = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM whatsapp_user_prefs WHERE phone_number = ?", Integer.class, phone);
+            return c != null && c > 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+    private String msg(String from, String key, Object... args) {
+        return messageService.get(getLang(from), key, args);
+    }
+
+    private String tr(String from, String en, String te) {
+        return "te".equalsIgnoreCase(getLang(from)) ? te : en;
+    }
+
+    private String getLang(String phone) {
+        String c = userLangs.get(phone);
+        if (c != null) return c;
+        try {
+            String d = jdbcTemplate.queryForObject("SELECT lang FROM whatsapp_user_prefs WHERE phone_number = ?", String.class, phone);
+            String v = "te".equalsIgnoreCase(d) ? "te" : "en";
+            userLangs.put(phone, v);
+            return v;
+        } catch (Exception e) { return "en"; }
+    }
+    private void setLang(String phone, String lang) {
+        String v = "te".equalsIgnoreCase(lang) ? "te" : "en";
+        userLangs.put(phone, v);
+        try {
+            jdbcTemplate.update("INSERT INTO whatsapp_user_prefs (phone_number, lang, updated_at) VALUES (?, ?, NOW()) ON CONFLICT (phone_number) DO UPDATE SET lang = EXCLUDED.lang, updated_at = NOW()", phone, v);
+        } catch (Exception ignored) {}
+    }
+    private void sendLanguagePrompt(String from) {
+        whatsAppClient.sendInteractiveButtons(from, "Oil Palm Mitra - Choose language / \u0c24\u0c46\u0c32\u0c41\u0c17\u0c41:", List.of(new ButtonOption("LANG_EN", "English"), new ButtonOption("LANG_TE", "\u0c24\u0c46\u0c32\u0c41\u0c17\u0c41")));
+    }
+
+    private void sendSavedAndMenu(String from, String message) {
+        whatsAppClient.sendText(from, message);
+        whatsAppClient.sendRawPayload(menuBuilder.buildMainMenuList(from, getLang(from)));
+    }
+
+    private void sendCancelledAndMenu(String from, String message) {
+        whatsAppClient.sendText(from, message);
+        whatsAppClient.sendRawPayload(menuBuilder.buildMainMenuList(from, getLang(from)));
+    }
+
+    private void cancelFertilizerFlow(String from) {
+        clearSession(from);
+        sprayDrafts.remove(from);
+        harvestDrafts.remove(from);
+        sendCancelledAndMenu(from, tr(from, msg(from, "msg.fert.cancelled"), "❌ ఎరువుల నమోదు రద్దు చేయబడింది."));
     }
 
     private void startFertilizerForm(String from) {
@@ -325,13 +522,27 @@ public class WhatsAppWebhookController {
         var cards = jdbcTemplate.queryForList(
             "SELECT display_name, society_rate_inr FROM fertilizer_rate_card ORDER BY id"
         );
-        StringBuilder sb = new StringBuilder("🌱 *Q1/4: Which fertilizer did you apply?*\n\nSupported names:\n");
+        StringBuilder sb = new StringBuilder(msg(from, "msg.fert.q1"));
         for (var r : cards) {
             sb.append("• ").append(r.get("display_name"))
               .append(" (Rs. ").append(r.get("society_rate_inr")).append(")\n");
         }
         sb.append("\nReply with name or alias (e.g. `Potash`, `Super`, `పొటాష్`), or `CANCEL`.");
-        whatsAppClient.sendText(from, sb.toString());
+        whatsAppClient.sendRawPayload(buildHarvestButtons(
+            from,
+            sb.toString(),
+            java.util.List.of(
+                java.util.Map.of("id", "FERT_CANCEL", "title", "Cancel")
+            )
+        ));
+    }
+
+    private void sendFertPromptWithCancel(String from, String text) {
+        whatsAppClient.sendRawPayload(buildHarvestButtons(
+            from,
+            text,
+            java.util.List.of(java.util.Map.of("id", "FERT_CANCEL", "title", "Cancel"))
+        ));
     }
 
     private void handleGuidedFertilizerStep(String from, DraftSession s, String text) {
@@ -340,22 +551,22 @@ public class WhatsAppWebhookController {
                 MatchResult match = matchFertilizer(text);
                 if (match.exact()) {
                     saveSession(from, new DraftSession("AWAIT_QTY", null, match.displayName(), match.rate(), 0, "BAG", null, false));
-                    whatsAppClient.sendText(from,
+                    sendFertPromptWithCancel(from,
                         "✅ Selected: *" + match.displayName() + "* (Rs. " + Math.round(match.rate()) + "/unit)\n"
-                        + "*Q2/4: How many bags or kg?* (e.g. `3` or `2.5 kg`)");
+                        + msg(from, "msg.fert.q.qty"));
                 } else if (match.displayName() != null) {
                     saveSession(from, new DraftSession("CONFIRM_FERTILIZER", match.displayName(), null, match.rate(), 0, "BAG", null, false));
                     whatsAppClient.sendInteractiveButtons(
                         from,
                         "🤔 Did you mean *" + match.displayName() + "* (Rs. " + Math.round(match.rate()) + "/unit)?",
                         List.of(
-                            new ButtonOption("DRAFT_TYPO_YES", "Yes, " + shortTitle(match.displayName())),
-                            new ButtonOption("DRAFT_TYPO_LIST", "Pick List"),
+                            new ButtonOption("DRAFT_TYPO_YES", (getLang(from).equalsIgnoreCase("te") ? "అవును, " : "Yes, ") + shortTitle(match.displayName())),
+                            new ButtonOption("DRAFT_TYPO_LIST", msg(from, "btn.pick.list")),
                             new ButtonOption("DRAFT_CANCEL", "Cancel")
                         )
                     );
                 } else {
-                    whatsAppClient.sendText(from,
+                    sendFertPromptWithCancel(from,
                         "⚠️ Couldn't match `" + text + "`. Reply with a supported name (e.g., `Super (SSP)`, `Potash (MOP)`, `Urea (Urea)`, `DAP (DAP)`) or `CANCEL`.");
                 }
             }
@@ -364,7 +575,7 @@ public class WhatsAppWebhookController {
                 String lower = text.toLowerCase();
                 if (lower.equals("yes") || lower.equals("y") || text.contains("అవును")) {
                     saveSession(from, new DraftSession("AWAIT_QTY", null, s.pendingFertilizer(), s.ratePerUnit(), 0, "BAG", null, false));
-                    whatsAppClient.sendText(from, "*Q2/4: How many bags or kg?* (e.g. `3` or `2.5 kg`)");
+                    whatsAppClient.sendText(from, msg(from, "msg.fert.q.qty"));
                 } else {
                     startFertilizerForm(from);
                 }
@@ -378,7 +589,7 @@ public class WhatsAppWebhookController {
                     saveSession(from, new DraftSession("AWAIT_DATE", null, s.selectedFertilizer(), s.ratePerUnit(), qty, unit, null, false));
                     sendDatePrompt(from);
                 } catch (NumberFormatException e) {
-                    whatsAppClient.sendText(from, "⚠️ Please enter a valid number (e.g. `3` or `2.5 kg`).");
+                    sendFertPromptWithCancel(from, "⚠️ Please enter a valid number (e.g. `3` or `2.5 kg`).");
                 }
             }
 
@@ -386,7 +597,7 @@ public class WhatsAppWebhookController {
                 LocalDate today = LocalDate.now();
                 LocalDate parsed = parseFlexibleDate(text);
                 if (parsed != null && parsed.isAfter(today)) {
-                    whatsAppClient.sendText(from, "⚠️ Date cannot be in the future. Enter *TODAY* or a past date.");
+                    sendFertPromptWithCancel(from, msg(from, "msg.fert.date.future"));
                     return;
                 }
                 boolean stale = (parsed == null) || ChronoUnit.DAYS.between(parsed, today) > STALE_DAYS_THRESHOLD;
@@ -402,9 +613,9 @@ public class WhatsAppWebhookController {
                         "⚠️ Date *" + (parsed == null ? "missing/unrecognized" : resolved)
                             + "* looks stale or unverified. Save as *" + resolved + "*?",
                         List.of(
-                            new ButtonOption("DATE_TODAY", "Use Today"),
-                            new ButtonOption("DATE_KEEP_STALE", "Keep Date"),
-                            new ButtonOption("DATE_REENTER", "Re-enter")
+                            new ButtonOption("DATE_TODAY", msg(from, "btn.use.today")),
+                            new ButtonOption("DATE_KEEP_STALE", msg(from, "btn.keep.date")),
+                            new ButtonOption("DATE_REENTER", msg(from, "btn.reenter"))
                         )
                     );
                     return;
@@ -418,7 +629,7 @@ public class WhatsAppWebhookController {
                     persistFertilizerLog(from, s);
                 } else {
                     clearSession(from);
-                    whatsAppClient.sendText(from, "Discarded. Send *Hi* anytime for Farm Menu.");
+                    whatsAppClient.sendText(from, msg(from, "msg.fert.discarded"));
                 }
             }
         }
@@ -439,7 +650,7 @@ public class WhatsAppWebhookController {
         try {
             qty = Double.parseDouble(parts[1].trim().replaceAll("[^0-9.]", ""));
         } catch (NumberFormatException e) {
-            whatsAppClient.sendText(from, "⚠️ Invalid quantity in `LOG`. Example: `LOG Potash, 3`");
+            whatsAppClient.sendText(from, msg(from, "msg.fert.qty.invalid"));
             return;
         }
         LocalDate today = LocalDate.now();
@@ -477,8 +688,8 @@ public class WhatsAppWebhookController {
             from,
             body,
             List.of(
-                new ButtonOption("DRAFT_SAVE", "Save"),
-                new ButtonOption("DRAFT_EDIT_QTY", "Edit Qty"),
+                new ButtonOption("DRAFT_SAVE", msg(from, "btn.save")),
+                new ButtonOption("DRAFT_EDIT_QTY", msg(from, "btn.edit.qty")),
                 new ButtonOption("DRAFT_CANCEL", "Cancel")
             )
         );
@@ -610,9 +821,9 @@ public class WhatsAppWebhookController {
                 + "Date: *" + date + "*" + (stale ? " (stale)" : "") + "\n"
                 + "Tap a preset or type hours (e.g. `3.5`).",
             List.of(
-                new ButtonOption("WATER_HOURS_2", "2 hrs"),
-                new ButtonOption("WATER_HOURS_4", "4 hrs"),
-                new ButtonOption("WATER_HOURS_6", "6 hrs")
+                new ButtonOption("WATER_HOURS_2", msg(from, "btn.hours.2")),
+                new ButtonOption("WATER_HOURS_4", msg(from, "btn.hours.4")),
+                new ButtonOption("WATER_CANCEL", "Cancel")
             )
         );
     }
@@ -632,8 +843,8 @@ public class WhatsAppWebhookController {
             from,
             summary,
             List.of(
-                new ButtonOption("WATER_CONFIRM_SAVE", "Save"),
-                new ButtonOption("WATER_EDIT_HOURS", "Edit Hours"),
+                new ButtonOption("WATER_CONFIRM_SAVE", msg(from, "btn.save")),
+                new ButtonOption("WATER_EDIT_HOURS", msg(from, "btn.edit.hours")),
                 new ButtonOption("DRAFT_CANCEL", "Cancel")
             )
         );
@@ -650,7 +861,7 @@ private void saveWaterWithHours(String from, double hours) {
                 + "• Next recommended: *" + next + "*");
         } catch (Exception e) {
             log.error("Failed to save irrigation log", e);
-            whatsAppClient.sendText(from, "⚠️ Could not save irrigation entry. Please try again.");
+            whatsAppClient.sendText(from, msg(from, "msg.water.save.error"));
         }
     }
     private void sendIrrigationAndFertilizerTablePng(String from) {
@@ -665,12 +876,11 @@ private void sendWaterDatePrompt(String from) {
         LocalDate today = LocalDate.now();
         whatsAppClient.sendInteractiveButtons(
             from,
-            "*Watering Log — Q1/2: Which date was irrigation done?*\n"
-                + "Tap *Today* (" + today + ") or *Yesterday* (" + today.minusDays(1) + "),\n"
-                + "or type `16/12/2026`, `16-12-26`, or `2 days ago`.",
+            msg(from, "msg.water.q1", today.toString(), today.minusDays(1).toString()),
             List.of(
-                new ButtonOption("WATER_DATE_TODAY", "Today"),
-                new ButtonOption("WATER_DATE_YESTERDAY", "Yesterday"),
+                new ButtonOption("WATER_DATE_TODAY", msg(from, "btn.today")),
+                new ButtonOption("WATER_DATE_YESTERDAY", msg(from, "btn.yesterday")),
+                new ButtonOption("WATER_CANCEL", "Cancel"),
                 new ButtonOption("DRAFT_CANCEL", "Cancel")
             )
         );
@@ -679,14 +889,11 @@ private void sendWaterDatePrompt(String from) {
     private void sendSprayCategoryMenu(String from) {
         whatsAppClient.sendInteractiveButtons(
             from,
-            "*Spray & Crop Protection — Choose category:*\n"
-                + "• *Insecticide* (rhinoceros beetle, bagworm)\n"
-                + "• *Fungicide* (bud rot, bunch rot)\n"
-                + "• *Herbicide* (ring weeding, inter-row)",
+            msg(from, "msg.spray.cat.menu"),
             List.of(
-                new ButtonOption("SPRAY_CAT_INSECTICIDE", "Insecticide"),
-                new ButtonOption("SPRAY_CAT_FUNGICIDE", "Fungicide"),
-                new ButtonOption("SPRAY_CAT_HERBICIDE", "Herbicide")
+                new ButtonOption("SPRAY_CAT_INSECTICIDE", msg(from, "btn.cat.insecticide")),
+                new ButtonOption("SPRAY_MORE_CATS", msg(from, "btn.cat.more")),
+                new ButtonOption("SPRAY_CANCEL", "Cancel")
             )
         );
     }
@@ -694,11 +901,13 @@ private void sendWaterDatePrompt(String from) {
     private void sendSprayMoreCategories(String from) {
         whatsAppClient.sendInteractiveButtons(
             from,
-            "*More Spray Options:*",
+            msg(from, "msg.spray.more.opts")
+                + "• *Fungicide* (bud rot, bunch rot)\n"
+                + "• *Herbicide* (ring weeding, inter-row)",
             List.of(
-                new ButtonOption("SPRAY_CAT_FOLIAR", "Foliar / Micro"),
-                new ButtonOption("SPRAY_CAT_ADJUVANT", "Sticker / Adjuvant"),
-                new ButtonOption("SPRAY_DATE_TODAY", "Skip -> Today")
+                new ButtonOption("SPRAY_CAT_FUNGICIDE", msg(from, "btn.cat.fungicide")),
+                new ButtonOption("SPRAY_CAT_HERBICIDE", msg(from, "btn.cat.herbicide")),
+                new ButtonOption("SPRAY_CANCEL", "Cancel")
             )
         );
     }
@@ -711,8 +920,8 @@ private void sendWaterDatePrompt(String from) {
                 + "Tap *Today* (" + today + ") or *Yesterday* (" + today.minusDays(1) + "),\n"
                 + "or type `16/12/2026`, `16-12-26`, or `2 days ago`.",
             List.of(
-                new ButtonOption("SPRAY_DATE_TODAY", "Today"),
-                new ButtonOption("SPRAY_DATE_YESTERDAY", "Yesterday"),
+                new ButtonOption("SPRAY_DATE_TODAY", msg(from, "btn.today")),
+                new ButtonOption("SPRAY_DATE_YESTERDAY", msg(from, "btn.yesterday")),
                 new ButtonOption("DRAFT_CANCEL", "Cancel")
             )
         );
@@ -726,8 +935,8 @@ private void sendDatePrompt(String from) {
                 + "Tap *Today* (" + today + ") or *Yesterday* (" + today.minusDays(1) + "),\n"
                 + "or type an old date like `16/12/2026`, `16-12-26`, or `2 days ago`.",
             List.of(
-                new ButtonOption("DATE_TODAY", "Today"),
-                new ButtonOption("DATE_YESTERDAY", "Yesterday"),
+                new ButtonOption("DATE_TODAY", msg(from, "btn.today")),
+                new ButtonOption("DATE_YESTERDAY", msg(from, "btn.yesterday")),
                 new ButtonOption("DRAFT_CANCEL", "Cancel")
             )
         );
@@ -823,10 +1032,11 @@ private void sendDatePrompt(String from) {
                 List.of("16 Dec 2026", "3.5 hrs", "Basin", "20 Dec 2026")
             );
             byte[] png = tableImageService.renderTablePng(
-                "Irrigation Log (210 Trees, Ampapuram)",
+                "Irrigation History (210 Trees, Ampapuram)",
                 List.of("Date", "Hours", "Method", "Next Due"),
                 rows,
-                new int[]{140, 110, 130, 140}
+                new int[]{140, 110, 130, 140},
+                new java.awt.Color(12, 74, 110), new java.awt.Color(186, 230, 253), new java.awt.Color(240, 249, 255)
             );
             whatsAppClient.uploadAndSendPng(from, png, "irrigation_log.png", "💧 Irrigation History & Next Due");
         } catch (Exception e) {
@@ -852,7 +1062,7 @@ private void sendDatePrompt(String from) {
                 return true;
             }
             if (parsed.isAfter(today)) {
-                whatsAppClient.sendText(from, "⚠️ Date cannot be in the future. Tap *Today* or *Yesterday*, or enter a past date.");
+                whatsAppClient.sendText(from, msg(from, "msg.water.date.future"));
                 return true;
             }
             boolean stale = java.time.temporal.ChronoUnit.DAYS.between(parsed, today) > STALE_DAYS_THRESHOLD;
@@ -866,17 +1076,609 @@ private void sendDatePrompt(String from) {
             try {
                 double hrs = Double.parseDouble(text.trim());
                 if (hrs <= 0 || hrs > 24) {
-                    whatsAppClient.sendText(from, "⚠️ Enter valid hours between *0.5* and *24*.");
+                    whatsAppClient.sendText(from, msg(from, "msg.water.hours.range"));
                     return true;
                 }
                 sendWaterConfirmPrompt(from, hrs);
                 return true;
             } catch (NumberFormatException e) {
-                whatsAppClient.sendText(from, "⚠️ Please tap *2 hrs*, *4 hrs*, *6 hrs* or type a number like `3.5`.");
+                whatsAppClient.sendText(from, msg(from, "msg.water.hours.invalid"));
                 return true;
             }
         }
         return false;
+    }
+
+
+    private void sendSprayMoreCategoriesMenu(String from) {
+        whatsAppClient.sendInteractiveButtons(
+            from,
+            msg(from, "msg.spray.more.title"),
+            List.of(
+                new ButtonOption("SPRAY_CAT_FOLIAR", msg(from, "btn.cat.foliar")),
+                new ButtonOption("SPRAY_CAT_ADJUVANT", msg(from, "btn.cat.adjuvant")),
+                new ButtonOption("DRAFT_CANCEL", "Cancel")
+            )
+        );
+    }
+
+    private final java.util.Map<String, String> pendingSprayCategory = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private void startSprayForm(String from, String category) {
+        pendingSprayCategory.put(from, category);
+        whatsAppClient.sendInteractiveButtons(
+            from,
+            "🧪 *Category:* " + category + "\nWhen was it sprayed?",
+            List.of(
+                new ButtonOption("SPRAY_DATE_TODAY", msg(from, "btn.today")),
+                new ButtonOption("SPRAY_DATE_YESTERDAY", msg(from, "btn.yesterday")),
+                new ButtonOption("DRAFT_CANCEL", "Cancel")
+            )
+        );
+    }
+
+
+    private record SprayDraft(String category, String step, String product, String dosage, String sprayDate, Double expenseInr) {
+        SprayDraft withStep(String s) { return new SprayDraft(category, s, product, dosage, sprayDate, expenseInr); }
+        SprayDraft withProduct(String p) { return new SprayDraft(category, step, p, dosage, sprayDate, expenseInr); }
+        SprayDraft withDosage(String d) { return new SprayDraft(category, step, product, d, sprayDate, expenseInr); }
+        SprayDraft withDate(String dt) { return new SprayDraft(category, step, product, dosage, dt, expenseInr); }
+        SprayDraft withExpense(Double e) { return new SprayDraft(category, step, product, dosage, sprayDate, e); }
+    }
+
+    private final java.util.Map<String, SprayDraft> sprayDrafts = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private void sendSprayExpensePrompt(String from, SprayDraft draft) {
+        java.util.Map<String, Object> payload = java.util.Map.of(
+            "messaging_product", "whatsapp",
+            "to", from,
+            "type", "interactive",
+            "interactive", java.util.Map.of(
+                "type", "button",
+                "body", java.util.Map.of("text", "💰 Expense (Rs.) for *" + draft.product() + "* (" + draft.dosage() + ")? Reply with amount (e.g. 450) or tap Skip."),
+                "action", java.util.Map.of(
+                    "buttons", java.util.List.of(
+                        java.util.Map.of("type", "reply", "reply", java.util.Map.of("id", "SPRAY_EXPENSE_SKIP", "title", "Skip (Rs.0)")),
+                        java.util.Map.of("type", "reply", "reply", java.util.Map.of("id", "SPRAY_CANCEL", "title", "Cancel"))
+                    )
+                )
+            )
+        );
+        whatsAppClient.sendRawPayload(payload);
+    }
+
+    private void sendSprayCategoryButtons(String from) {
+        sprayDrafts.remove(from);
+        java.util.Map<String, Object> payload = java.util.Map.of(
+            "messaging_product", "whatsapp",
+            "to", from,
+            "type", "interactive",
+            "interactive", java.util.Map.of(
+                "type", "button",
+                "body", java.util.Map.of("text", msg(from, "msg.spray.menu.body")),
+                "action", java.util.Map.of(
+                    "buttons", java.util.List.of(
+                        java.util.Map.of("type", "reply", "reply", java.util.Map.of("id", "SPRAY_CAT_INSECTICIDE", "title", msg(from, "btn.cat.insecticide"))),
+                        java.util.Map.of("type", "reply", "reply", java.util.Map.of("id", "SPRAY_MORE_CATS", "title", msg(from, "btn.cat.more.pest"))),
+                        java.util.Map.of("type", "reply", "reply", java.util.Map.of("id", "SPRAY_CANCEL", "title", "Cancel"))
+                    )
+                )
+            )
+        );
+        whatsAppClient.sendRawPayload(payload);
+    }
+
+    private void sendSprayMoreCategoryButtons(String from) {
+        java.util.Map<String, Object> payload = java.util.Map.of(
+            "messaging_product", "whatsapp",
+            "to", from,
+            "type", "interactive",
+            "interactive", java.util.Map.of(
+                "type", "button",
+                "body", java.util.Map.of("text", msg(from, "msg.spray.more.title")),
+                "action", java.util.Map.of(
+                    "buttons", java.util.List.of(
+                        java.util.Map.of("type", "reply", "reply", java.util.Map.of("id", "SPRAY_CAT_FUNGICIDE", "title", msg(from, "btn.cat.fungicide"))),
+                        java.util.Map.of("type", "reply", "reply", java.util.Map.of("id", "SPRAY_CAT_HERBICIDE", "title", msg(from, "btn.cat.herbicide"))),
+                        java.util.Map.of("type", "reply", "reply", java.util.Map.of("id", "SPRAY_CANCEL", "title", "Cancel"))
+                    )
+                )
+            )
+        );
+        whatsAppClient.sendRawPayload(payload);
+    }
+
+    private void sendSprayPromptWithCancel(String from, String text) {
+        java.util.Map<String, Object> payload = java.util.Map.of(
+            "messaging_product", "whatsapp",
+            "to", from,
+            "type", "interactive",
+            "interactive", java.util.Map.of(
+                "type", "button",
+                "body", java.util.Map.of("text", text),
+                "action", java.util.Map.of(
+                    "buttons", java.util.List.of(
+                        java.util.Map.of("type", "reply", "reply", java.util.Map.of("id", "SPRAY_CANCEL", "title", "Cancel"))
+                    )
+                )
+            )
+        );
+        whatsAppClient.sendRawPayload(payload);
+    }
+
+    private void startSprayCategoryLog(String from, String category) {
+        sprayDrafts.put(from, new SprayDraft(category, "AWAIT_PRODUCT", null, null, null, null));
+        String example = switch (category) {
+            case "INSECTICIDE" -> "e.g. Chlorpyrifos / Rhinoceros beetle bait";
+            case "FUNGICIDE" -> "e.g. Copper oxychloride / Mancozeb";
+            case "HERBICIDE" -> "e.g. Glyphosate / Paraquat";
+            case "FOLIAR_MICRO" -> "e.g. Boron + Magnesium foliar mix";
+            default -> "e.g. Silicone spreader / sticker";
+        };
+        sendSprayPromptWithCancel(
+            from,
+            msg(from, "msg.spray.q1", category, example)
+        );
+    }
+
+    private boolean handleSprayDraftText(String from, String text) {
+        SprayDraft draft = sprayDrafts.get(from);
+        if (draft == null) return false;
+        String trimmed = text.trim();
+        return switch (draft.step()) {
+            case "AWAIT_PRODUCT" -> {
+                sprayDrafts.put(from, draft.withProduct(trimmed).withStep("AWAIT_DOSAGE"));
+                sendSprayPromptWithCancel(from, msg(from, "msg.spray.q2"));
+                yield true;
+            }
+            case "AWAIT_DOSAGE" -> {
+                SprayDraft updated = draft.withDosage(trimmed).withStep("AWAIT_EXPENSE");
+                sprayDrafts.put(from, updated);
+                sendSprayExpensePrompt(from, updated);
+                yield true;
+            }
+            case "AWAIT_EXPENSE" -> {
+                String cleaned = trimmed.replaceAll("[^0-9.]", "");
+                if (cleaned.isEmpty()) {
+                    sendSprayPromptWithCancel(from, "Please enter a valid expense amount in Rs. (e.g. 450) or tap Skip.");
+                    yield true;
+                }
+                double amt = Double.parseDouble(cleaned);
+                SprayDraft updated = draft.withExpense(amt).withStep("AWAIT_DATE");
+                sprayDrafts.put(from, updated);
+                sendSprayDateButtons(from, updated.category(), updated.product(), updated.dosage());
+                yield true;
+            }
+            case "AWAIT_DATE" -> {
+                sendSprayConfirmPrompt(from, draft.withDate(trimmed));
+                yield true;
+            }
+            default -> false;
+        };
+    }
+
+    private void sendSprayDateButtons(String from, String category, String product, String dosage) {
+        java.util.Map<String, Object> payload = java.util.Map.of(
+            "messaging_product", "whatsapp",
+            "to", from,
+            "type", "interactive",
+            "interactive", java.util.Map.of(
+                "type", "button",
+                "body", java.util.Map.of("text", msg(from, "msg.spray.q3", category, product, dosage)),
+                "action", java.util.Map.of(
+                    "buttons", java.util.List.of(
+                        java.util.Map.of("type", "reply", "reply", java.util.Map.of("id", "SPRAY_DATE_TODAY", "title", msg(from, "btn.today"))),
+                        java.util.Map.of("type", "reply", "reply", java.util.Map.of("id", "SPRAY_DATE_YESTERDAY", "title", msg(from, "btn.yesterday"))),
+                        java.util.Map.of("type", "reply", "reply", java.util.Map.of("id", "SPRAY_CANCEL", "title", "Cancel"))
+                    )
+                )
+            )
+        );
+        whatsAppClient.sendRawPayload(payload);
+    }
+
+    private void finalizeSprayDraft(String from, SprayDraft draft) {
+        sprayDrafts.remove(from);
+        String dateStr = draft.sprayDate() != null ? draft.sprayDate() : java.time.LocalDate.now().toString();
+        try {
+            java.sql.Date sqlDate = java.sql.Date.valueOf(java.time.LocalDate.parse(dateStr));
+            jdbcTemplate.update(
+                "INSERT INTO spray_logs (applied_date, chemical_name, dose, target_pest, cost_inr) VALUES (?, ?, ?, ?, ?)",
+                sqlDate, draft.product(), draft.dosage(), draft.category()
+            );
+        } catch (Exception ex) {
+            log.warn("spray_logs insert fallback ({}): {}", draft.category(), ex.getMessage());
+        }
+        whatsAppClient.sendText(
+            from,
+            "✅ *Spray Logged*\n"
+                + "• *Type:* " + draft.category() + "\n"
+                + "• *Product:* " + draft.product() + "\n"
+                + "• *Dosage:* " + draft.dosage() + "\n"
+                + "• *Expense:* Rs. " + String.format("%.0f", draft.expenseInr() != null ? draft.expenseInr() : 0.0) + "\n"
+                + "• *Date:* " + dateStr
+        );
+        sendSavedAndMenu(from, tr(from, msg(from, "msg.spray.saved"), "✅ పిచికారీ నమోదు సేవ్ చేయబడింది."));
+    }
+
+
+    private void sendSprayConfirmPrompt(String from, SprayDraft draft) {
+        sprayDrafts.put(from, draft.withStep("AWAIT_CONFIRM"));
+        String summary = "📋 *Confirm Spray Entry*\n"
+            + "• *Type:* " + draft.category() + "\n"
+            + "• *Product:* " + draft.product() + "\n"
+            + "• *Dosage:* " + draft.dosage() + "\n"
+            + "• *Expense:* Rs. " + String.format("%.0f", draft.expenseInr() != null ? draft.expenseInr() : 0.0) + "\n"
+            + "• *Date:* " + draft.sprayDate() + "\n\n"
+            + msg(from, "msg.spray.confirm.tail");
+
+        java.util.Map<String, Object> payload = java.util.Map.of(
+            "messaging_product", "whatsapp",
+            "to", from,
+            "type", "interactive",
+            "interactive", java.util.Map.of(
+                "type", "button",
+                "body", java.util.Map.of("text", summary),
+                "action", java.util.Map.of(
+                    "buttons", java.util.List.of(
+                        java.util.Map.of("type", "reply", "reply", java.util.Map.of("id", "SPRAY_CONFIRM_SAVE", "title", msg(from, "btn.save"))),
+                        java.util.Map.of("type", "reply", "reply", java.util.Map.of("id", "SPRAY_CONFIRM_RESTART", "title", msg(from, "btn.edit.restart"))),
+                        java.util.Map.of("type", "reply", "reply", java.util.Map.of("id", "SPRAY_CANCEL", "title", "Cancel"))
+                    )
+                )
+            )
+        );
+        whatsAppClient.sendRawPayload(payload);
+    }
+
+
+    private void sendSprayTablePng(String from) {
+        java.util.List<java.util.List<String>> rows = new java.util.ArrayList<>();
+        try {
+            java.util.List<java.util.Map<String, Object>> dbRows = jdbcTemplate.queryForList(
+                "SELECT COALESCE(TO_CHAR(applied_date, 'YYYY-MM-DD'), CAST(applied_date AS TEXT), '-') AS d, "
+                    + "COALESCE(target_pest, '-') AS cat, "
+                    + "COALESCE(chemical_name, '-') AS prod, "
+                    + "COALESCE(dose, '-') AS dose, "
+                    + "COALESCE(cost_inr, 0) AS cost_inr "
+                    + "FROM spray_logs ORDER BY applied_date DESC, id DESC LIMIT 25"
+            );
+            for (var r : dbRows) {
+                double cost = r.get("cost_inr") instanceof Number n ? n.doubleValue() : 0.0;
+                rows.add(java.util.List.of(
+                    String.valueOf(r.get("d")),
+                    String.valueOf(r.get("cat")),
+                    String.format("%s (%s) - Rs.%.0f", r.get("prod"), r.get("dose"), cost)
+                ));
+            }
+        } catch (Exception ex) {
+            log.warn("spray_log query fallback: {}", ex.getMessage());
+        }
+        if (rows.isEmpty()) {
+            rows.add(java.util.List.of("No entries", "-", "Log a spray to view"));
+        }
+        byte[] png;
+        try {
+            png = tableImageService.renderTablePng(
+                "Spray History (210 Trees, Ampapuram)",
+                List.of("Date", "Type", "Product & Dose"),
+                rows,
+                new int[]{140, 150, 280},
+                new java.awt.Color(146, 64, 14), new java.awt.Color(254, 215, 170), new java.awt.Color(255, 247, 237)
+            );
+        } catch (Exception ex) {
+            log.warn("Failed to render spray_log.png: {}", ex.getMessage());
+            whatsAppClient.sendText(from, msg(from, "msg.spray.png.error"));
+            return;
+        }
+        try {
+            whatsAppClient.uploadAndSendPng(from, png, "spray_log.png", "🧪 Spray & Pesticide Log");
+        } catch (Exception ex) {
+            log.warn("Failed to send spray_log.png: {}", ex.getMessage());
+            whatsAppClient.sendText(from, msg(from, "msg.spray.upload.error"));
+        }
+    }
+
+    private void sendAllLogsTablePng(String from) {
+        java.util.List<java.util.List<String>> fertRows = new java.util.ArrayList<>();
+        java.util.List<java.util.List<String>> irrRows = new java.util.ArrayList<>();
+        java.util.List<java.util.List<String>> sprayRows = new java.util.ArrayList<>();
+
+        try {
+            var dbRows = jdbcTemplate.queryForList(
+                "SELECT COALESCE(TO_CHAR(applied_date, 'YYYY-MM-DD'), '-') AS d, "
+                    + "COALESCE(fertilizer_type, '-') AS item, "
+                    + "COALESCE(CAST(total_kg AS TEXT), '-') || ' kg' AS qty "
+                    + "FROM fertilizer_logs ORDER BY applied_date DESC, id DESC LIMIT 10"
+            );
+            for (var r : dbRows) {
+                fertRows.add(java.util.List.of(
+                    String.valueOf(r.get("d")),
+                    String.valueOf(r.get("item")),
+                    String.valueOf(r.get("qty"))
+                ));
+            }
+        } catch (Exception ex) {
+            log.warn("all_logs fertilizer query fallback: {}", ex.getMessage());
+        }
+        if (fertRows.isEmpty()) fertRows.add(java.util.List.of("-", "No entries", "-"));
+
+        try {
+            var dbRows = jdbcTemplate.queryForList(
+                "SELECT COALESCE(TO_CHAR(irrigated_date, 'YYYY-MM-DD'), '-') AS d, "
+                    + "COALESCE(source, '-') AS src, "
+                    + "COALESCE(TO_CHAR(next_due_date, 'YYYY-MM-DD'), '-') AS due "
+                    + "FROM irrigation_logs ORDER BY irrigated_date DESC, id DESC LIMIT 10"
+            );
+            for (var r : dbRows) {
+                irrRows.add(java.util.List.of(
+                    String.valueOf(r.get("d")),
+                    String.valueOf(r.get("src")),
+                    "Due: " + r.get("due")
+                ));
+            }
+        } catch (Exception ex) {
+            log.warn("all_logs irrigation query fallback: {}", ex.getMessage());
+        }
+        if (irrRows.isEmpty()) irrRows.add(java.util.List.of("-", "No entries", "-"));
+
+        try {
+            var dbRows = jdbcTemplate.queryForList(
+                "SELECT COALESCE(TO_CHAR(applied_date, 'YYYY-MM-DD'), '-') AS d, "
+                    + "COALESCE(target_pest, '-') AS pest, "
+                    + "COALESCE(chemical_name, '-') || ' (' || COALESCE(dose, '-') || ')' AS prod, "
+                    + "COALESCE(cost_inr, 0) AS cost_inr "
+                    + "FROM spray_logs ORDER BY applied_date DESC, id DESC LIMIT 10"
+            );
+            for (var r : dbRows) {
+                double cost = r.get("cost_inr") instanceof Number n ? n.doubleValue() : 0.0;
+                sprayRows.add(java.util.List.of(
+                    String.valueOf(r.get("d")),
+                    String.valueOf(r.get("pest")),
+                    String.valueOf(r.get("prod")),
+                    String.format("Rs.%.0f", cost)
+                ));
+            }
+        } catch (Exception ex) {
+            log.warn("all_logs spray query fallback: {}", ex.getMessage());
+        }
+        if (sprayRows.isEmpty()) sprayRows.add(java.util.List.of("-", "No entries", "-", "-"));
+
+        try {
+            byte[] fertPng = tableImageService.renderTablePng(
+                "Fertilizer History (210 Trees, Ampapuram)", List.of("Date", "Item", "Qty"), fertRows, new int[]{130, 270, 170},
+                new java.awt.Color(27, 94, 32), new java.awt.Color(220, 237, 200), new java.awt.Color(241, 248, 233)
+            );
+            byte[] irrPng = tableImageService.renderTablePng(
+                "Irrigation History (210 Trees, Ampapuram)", List.of("Date", "Source", "Next Due"), irrRows, new int[]{130, 230, 210},
+                new java.awt.Color(12, 74, 110), new java.awt.Color(186, 230, 253), new java.awt.Color(240, 249, 255)
+            );
+            byte[] sprayPng = tableImageService.renderTablePng(
+                "Spray History (210 Trees, Ampapuram)", List.of("Date", "Type", "Product & Dose", "Cost"), sprayRows, new int[]{120, 120, 220, 110},
+                new java.awt.Color(146, 64, 14), new java.awt.Color(254, 215, 170), new java.awt.Color(255, 247, 237)
+            );
+
+            java.awt.image.BufferedImage imgFert = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(fertPng));
+            java.awt.image.BufferedImage imgIrr = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(irrPng));
+            java.awt.image.BufferedImage imgSpray = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(sprayPng));
+
+            int gap = 20;
+            int width = Math.max(imgFert.getWidth(), Math.max(imgIrr.getWidth(), imgSpray.getWidth()));
+            int height = imgFert.getHeight() + imgIrr.getHeight() + imgSpray.getHeight() + (gap * 2);
+
+            java.awt.image.BufferedImage canvas = new java.awt.image.BufferedImage(width, height, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+            java.awt.Graphics2D g = canvas.createGraphics();
+            g.setColor(new java.awt.Color(248, 250, 252));
+            g.fillRect(0, 0, width, height);
+
+            int y = 0;
+            g.drawImage(imgFert, 0, y, null);
+            y += imgFert.getHeight() + gap;
+
+            g.drawImage(imgSpray, 0, y, null);
+            y += imgSpray.getHeight() + gap;
+
+            g.drawImage(imgIrr, 0, y, null);
+            g.dispose();
+
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            javax.imageio.ImageIO.write(canvas, "png", out);
+            whatsAppClient.uploadAndSendPng(from, out.toByteArray(), "all_logs_composite.png", "📋 Farm History");
+        } catch (Exception ex) {
+            log.warn("Failed to render all_logs_composite.png: {}", ex.getMessage());
+            whatsAppClient.sendText(from, "⚠️ Could not render combined logs image right now.");
+        }
+    }
+
+
+    private record HarvestDraft(String step, double weightTons, double ratePerTon, String date) {
+        HarvestDraft withRate(double r) { return new HarvestDraft(step, weightTons, r, date); }
+        HarvestDraft withDate(String d) { return new HarvestDraft(step, weightTons, ratePerTon, d); }
+        HarvestDraft withStep(String s) { return new HarvestDraft(s, weightTons, ratePerTon, date); }
+    }
+
+    private void startHarvestLog(String from) {
+        harvestDrafts.put(from, new HarvestDraft("AWAIT_WEIGHT", 0.0, 0.0, java.time.LocalDate.now().toString()));
+        whatsAppClient.sendRawPayload(buildHarvestButtons(
+            from,
+            msg(from, "msg.harvest.q1"),
+            java.util.List.of(java.util.Map.of("id", "HARVEST_CANCEL", "title", "Cancel"))
+        ));
+    }
+
+    private void sendHarvestRatePrompt(String from, HarvestDraft d) {
+        String body = msg(from, "msg.harvest.q2", String.format(java.util.Locale.US, "%.2f", d.weightTons()));
+        whatsAppClient.sendRawPayload(buildHarvestButtons(
+            from,
+            body,
+            java.util.List.of(
+                java.util.Map.of("id", "HARVEST_RATE_SKIP", "title", "Skip"),
+                java.util.Map.of("id", "HARVEST_CANCEL", "title", "Cancel")
+            )
+        ));
+    }
+
+    private void sendHarvestDateButtons(String from, HarvestDraft d) {
+        String ratePart = d.ratePerTon() > 0
+            ? String.format(java.util.Locale.US, "Rs. %.0f/T", d.ratePerTon())
+            : "Skipped";
+        String body = msg(from, "msg.harvest.q3", String.format(java.util.Locale.US, "%.2f", d.weightTons()), ratePart);
+        whatsAppClient.sendRawPayload(buildHarvestButtons(
+            from,
+            body,
+            java.util.List.of(
+                java.util.Map.of("id", "HARVEST_DATE_TODAY", "title", msg(from, "btn.today")),
+                java.util.Map.of("id", "HARVEST_DATE_YESTERDAY", "title", msg(from, "btn.yesterday")),
+                java.util.Map.of("id", "HARVEST_CANCEL", "title", "Cancel")
+            )
+        ));
+    }
+
+    private void sendHarvestConfirmPrompt(String from, HarvestDraft d) {
+        harvestDrafts.put(from, d.withStep("AWAIT_CONFIRM"));
+        double rev = d.weightTons() * d.ratePerTon();
+        String rateStr = d.ratePerTon() > 0 ? String.format(java.util.Locale.US, "Rs. %.0f/T", d.ratePerTon()) : "Skipped";
+        String revStr = rev > 0 ? String.format(java.util.Locale.US, "Rs. %.0f", rev) : "-";
+        String body = String.format(
+            java.util.Locale.US,
+            "🌴 *Harvest Summary*\n• Date: *%s*%n• Weight: *%.2f T*%n• Rate: *%s*%n• Revenue: *%s*",
+            d.date(), d.weightTons(), rateStr, revStr
+        );
+        whatsAppClient.sendRawPayload(buildHarvestButtons(
+            from,
+            body,
+            java.util.List.of(
+                java.util.Map.of("id", "HARVEST_CONFIRM_SAVE", "title", msg(from, "btn.save")),
+                java.util.Map.of("id", "HARVEST_CONFIRM_RESTART", "title", msg(from, "btn.restart")),
+                java.util.Map.of("id", "HARVEST_CANCEL", "title", "Cancel")
+            )
+        ));
+    }
+
+    private void finalizeHarvestDraft(String from, HarvestDraft d) {
+        try {
+            com.farm.oilpalm.model.FieldObservation obs = new com.farm.oilpalm.model.FieldObservation();
+            obs.setFarmId(DEFAULT_FARM_ID);
+            obs.setObservedDate(java.time.LocalDate.parse(d.date()));
+            obs.setObservationType("HARVEST");
+            obs.setHarvestTons(d.weightTons());
+            obs.setRawInput("rate=" + d.ratePerTon());
+            obs.setAiDiagnosis("MANUAL_HARVEST");
+            fieldObservationRepository.save(obs);
+            harvestDrafts.remove(from);
+
+            double rev = d.weightTons() * d.ratePerTon();
+            String msg = d.ratePerTon() > 0
+                ? String.format(java.util.Locale.US, "✅ Harvest saved (%s): *%.2f T* @ *Rs. %.0f/T* (Revenue: *Rs. %.0f*)", d.date(), d.weightTons(), d.ratePerTon(), rev)
+                : String.format(java.util.Locale.US, "✅ Harvest saved (%s): *%.2f T*", d.date(), d.weightTons());
+            whatsAppClient.sendText(from, msg);
+            sendHarvestHistoryPng(from);
+        } catch (Exception ex) {
+            whatsAppClient.sendText(from, "⚠️ Failed to save harvest entry: " + ex.getMessage());
+        }
+        sendSavedAndMenu(from, tr(from, msg(from, "msg.harvest.saved"), "✅ కోత నమోదు సేవ్ చేయబడింది."));
+    }
+
+    private java.util.Map<String, Object> buildHarvestButtons(
+            String to, String bodyText, java.util.List<java.util.Map<String, String>> buttons) {
+        java.util.List<java.util.Map<String, Object>> replyButtons = buttons.stream()
+            .map(b -> java.util.Map.<String, Object>of(
+                "type", "reply",
+                "reply", java.util.Map.of("id", b.get("id"), "title", b.get("title"))
+            ))
+            .toList();
+        return java.util.Map.of(
+            "messaging_product", "whatsapp",
+            "to", to,
+            "type", "interactive",
+            "interactive", java.util.Map.of(
+                "type", "button",
+                "body", java.util.Map.of("text", bodyText),
+                "action", java.util.Map.of("buttons", replyButtons)
+            )
+        );
+    }
+
+    private boolean handleHarvestDraftText(String from, String text) {
+        HarvestDraft d = harvestDrafts.get(from);
+        if (d == null) return false;
+        String t = text.trim();
+        try {
+            switch (d.step()) {
+                case "AWAIT_WEIGHT" -> {
+                    double weight = Double.parseDouble(t);
+                    if (weight <= 0) {
+                        whatsAppClient.sendText(from, "⚠️ Weight must be greater than 0 (e.g. `1.8`).");
+                        return true;
+                    }
+                    HarvestDraft updated = new HarvestDraft("AWAIT_RATE", weight, 0.0, d.date());
+                    harvestDrafts.put(from, updated);
+                    sendHarvestRatePrompt(from, updated);
+                }
+                case "AWAIT_RATE" -> {
+                    double rate = Double.parseDouble(t);
+                    if (rate < 0) {
+                        whatsAppClient.sendText(from, "⚠️ Rate cannot be negative (e.g. `13500`).");
+                        return true;
+                    }
+                    HarvestDraft updated = d.withRate(rate).withStep("AWAIT_DATE");
+                    harvestDrafts.put(from, updated);
+                    sendHarvestDateButtons(from, updated);
+                }
+                case "AWAIT_DATE" -> {
+                    java.time.LocalDate.parse(t);
+                    sendHarvestConfirmPrompt(from, d.withDate(t));
+                }
+                default -> whatsAppClient.sendText(from, msg(from, "msg.harvest.action.hint"));
+            }
+        } catch (Exception ex) {
+            if ("AWAIT_WEIGHT".equals(d.step())) {
+                whatsAppClient.sendText(from, msg(from, "msg.harvest.err.weight"));
+            } else if ("AWAIT_RATE".equals(d.step())) {
+                whatsAppClient.sendText(from, msg(from, "msg.harvest.err.rate"));
+            } else if ("AWAIT_DATE".equals(d.step())) {
+                whatsAppClient.sendText(from, msg(from, "msg.harvest.err.date"));
+            }
+        }
+        return true;
+    }
+
+
+    private void sendHarvestHistoryPng(String to) {
+        try {
+            var obsList = fieldObservationRepository.findByFarmIdOrderByObservedDateDesc(DEFAULT_FARM_ID);
+            List<List<String>> rows = obsList.stream()
+                .filter(o -> "HARVEST".equalsIgnoreCase(o.getObservationType()) && o.getHarvestTons() != null)
+                .limit(15)
+                .map(o -> {
+                    double rate = 0.0;
+                    if (o.getRawInput() != null && o.getRawInput().startsWith("rate=")) {
+                        try { rate = Double.parseDouble(o.getRawInput().substring(5).split(",")[0].trim()); } catch (Exception ignored) {}
+                    }
+                    double rev = o.getHarvestTons() * rate;
+                    return List.of(
+                        String.valueOf(o.getObservedDate()),
+                        String.format(java.util.Locale.US, "%.2f", o.getHarvestTons()),
+                        rate > 0 ? String.format(java.util.Locale.US, "%.0f", rate) : "-",
+                        rev > 0 ? String.format(java.util.Locale.US, "%.0f", rev) : "-"
+                    );
+                })
+                .toList();
+            if (rows.isEmpty()) {
+                rows = List.of(List.of("-", "No entries", "-", "-"));
+            }
+            byte[] png = tableImageService.renderTablePng(
+                "Harvest History (210 Trees, Ampapuram)",
+                List.of("Date", "Weight (T)", "Rate/T", "Revenue (Rs.)"),
+                rows,
+                new int[]{140, 120, 120, 160},
+                new java.awt.Color(27, 94, 32), new java.awt.Color(220, 237, 200), new java.awt.Color(241, 248, 233)
+            );
+            whatsAppClient.uploadAndSendPng(to, png, "harvest_history.png", "🌴 Harvest History (210 Trees, Ampapuram)");
+        } catch (Exception ex) {
+            log.warn("Failed to render harvest history PNG: {}", ex.getMessage());
+            whatsAppClient.sendText(to, "⚠️ Could not load Harvest History right now.");
+        }
     }
 
 }
