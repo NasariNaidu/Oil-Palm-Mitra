@@ -65,11 +65,6 @@ public class WhatsAppMenuBuilder {
                 "id", "MENU_HARVEST",
                 "title", te ? "\u0c15\u0c4b\u0c24 \u0c06\u0c26\u0c3e\u0c2f\u0c02" : "Harvest Revenue",
                 "description", te ? "\u0c06\u0c26\u0c3e\u0c2f\u0c02, \u0c2c\u0c30\u0c41\u0c35\u0c41, \u0c30\u0c47\u0c1f\u0c41" : "Revenue, weight, rate & summary"
-            ),
-            Map.of(
-                "id", "LANG_MENU",
-                "title", te ? "\u0c2d\u0c3e\u0c37 (EN/\u0c24\u0c46)" : "Language (EN/TE)",
-                "description", te ? "English \u0c32\u0c47\u0c26\u0c3e \u0c24\u0c46\u0c32\u0c41\u0c17\u0c41 \u0c2e\u0c3e\u0c30\u0c4d\u0c1a\u0c02\u0c21\u0c3f" : "Switch English or Telugu"
             )
         );
 

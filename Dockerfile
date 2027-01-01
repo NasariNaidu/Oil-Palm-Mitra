@@ -10,4 +10,8 @@ RUN --mount=type=cache,target=/root/.m2 \
 FROM eclipse-temurin:21-jre
 WORKDIR /app
 COPY --from=build /app/target/*.jar app.jar
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends fontconfig fonts-noto-core fonts-noto-extra \
+    && fc-cache -f \
+    && rm -rf /var/lib/apt/lists/*
 ENTRYPOINT ["java", "-jar", "/app/app.jar"]

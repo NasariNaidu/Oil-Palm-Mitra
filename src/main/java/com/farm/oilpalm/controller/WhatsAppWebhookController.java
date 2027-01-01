@@ -8,7 +8,10 @@ import com.farm.oilpalm.service.WhatsAppClient;
 import com.farm.oilpalm.service.WhatsAppClient.ButtonOption;
 import com.farm.oilpalm.service.WhatsAppMenuBuilder;
 import com.farm.oilpalm.onboarding.Farmer;
+import com.farm.oilpalm.onboarding.Farmer;
 import com.farm.oilpalm.onboarding.FarmerRepository;
+import com.farm.oilpalm.onboarding.FarmPlot;
+import com.farm.oilpalm.onboarding.FarmPlotRepository;
 import com.farm.oilpalm.onboarding.InboundMessage;
 import com.farm.oilpalm.onboarding.RegistrationService;
 import com.farm.oilpalm.service.MessageService;
@@ -67,6 +70,7 @@ public class WhatsAppWebhookController {
     private final FarmLedgerService farmLedgerService;
     private final JdbcTemplate jdbcTemplate;
     private final FarmerRepository farmerRepository;
+    private final FarmPlotRepository farmPlotRepository;
     private final RegistrationService registrationService;
     private final Map<String, Boolean> seenMessageIds = Collections.synchronizedMap(
             new LinkedHashMap<>(1024, 0.75f, true) {
@@ -84,6 +88,7 @@ public class WhatsAppWebhookController {
             JdbcTemplate jdbcTemplate,
             MessageService messageService,
             FarmerRepository farmerRepository,
+            FarmPlotRepository farmPlotRepository,
             RegistrationService registrationService) {
         this.whatsAppClient = whatsAppClient;
         this.menuBuilder = menuBuilder;
@@ -92,6 +97,7 @@ public class WhatsAppWebhookController {
         this.farmLedgerService = farmLedgerService;
         this.jdbcTemplate = jdbcTemplate;
         this.farmerRepository = farmerRepository;
+        this.farmPlotRepository = farmPlotRepository;
         this.registrationService = registrationService;
     }
 
@@ -389,7 +395,7 @@ public class WhatsAppWebhookController {
                             + "COALESCE(chemical_name, 'Spray') AS item, "
                             + "COALESCE(dose, '-') AS qty, "
                             + "COALESCE(cost_inr, 0) AS cost_inr "
-                            + "FROM spray_logs ORDER BY applied_date DESC, id DESC LIMIT 10"
+                            + "FROM spray_logs ORDER BY applied_date DESC, id DESC LIMIT 5"
                     );
                     for (var sr : sprayCostRows) {
                         double c = ((Number) sr.get("cost_inr")).doubleValue();
@@ -407,10 +413,11 @@ public class WhatsAppWebhookController {
                 totalCost += sprayTotal;
                 rows.add(List.of("TOTAL", "All Splits + Spray", "-", String.format("Rs. %.0f", totalCost)));
 
+                boolean isTe = "te".equalsIgnoreCase(getLang(from));
                 byte[] png = tableImageService.renderTablePng(
-                    "Fertilizer History (210 Trees, Ampapuram)",
-                    List.of("Date", "Fertilizer", "Qty", "Cost (Rs.)"),
-                    rows,
+                    formatPlotTitle(isTe ? "ఎరువుల చరిత్ర" : "Fertilizer History", from),
+                    isTe ? List.of("తేదీ", "ఎరువు", "పరిమాణం", "ఖర్చు (రూ.)") : List.of("Date", "Fertilizer", "Qty", "Cost (Rs.)"),
+                    localizeRowsTe(rows, isTe),
                     new int[]{130, 210, 110, 120}
                 );
                 whatsAppClient.uploadAndSendPng(from, png, "expense_ledger.png", "💰 Fertilizer Expense Ledger (Rate Card Calc)");
@@ -459,10 +466,11 @@ public class WhatsAppWebhookController {
                     ));
                 }
 
+                boolean isTe = "te".equalsIgnoreCase(getLang(from));
                 byte[] png = tableImageService.renderTablePng(
-                    "Harvest Revenue & Summary",
-                    List.of("Date", "Weight (T)", "Rate/T", "Revenue (Rs.)"),
-                    rows,
+                    isTe ? "దిగుబడి ఆదాయం & సారాంశం" : "Harvest Revenue & Summary",
+                    isTe ? List.of("తేదీ", "బరువు (ట)", "ధర/ట", "ఆదాయం (రూ.)") : List.of("Date", "Weight (T)", "Rate/T", "Revenue (Rs.)"),
+                    localizeRowsTe(rows, isTe),
                     new int[]{140, 120, 120, 160},
                     new java.awt.Color(27, 94, 32), new java.awt.Color(220, 237, 200), new java.awt.Color(241, 248, 233)
                 );
@@ -1085,10 +1093,11 @@ private void sendDatePrompt(String from) {
                 List.of("Today", "4.0 hrs", "Manual", "Next +4d"),
                 List.of("16 Dec 2026", "3.5 hrs", "Basin", "20 Dec 2026")
             );
+            boolean isTe = "te".equalsIgnoreCase(getLang(from));
             byte[] png = tableImageService.renderTablePng(
-                "Irrigation History (210 Trees, Ampapuram)",
-                List.of("Date", "Hours", "Method", "Next Due"),
-                rows,
+                formatPlotTitle(isTe ? "నీటిపారుదల చరిత్ర" : "Irrigation History", from),
+                isTe ? List.of("తేదీ", "గంటలు", "పద్ధతి", "తదుపరి తేదీ") : List.of("Date", "Hours", "Method", "Next Due"),
+                localizeRowsTe(rows, isTe),
                 new int[]{140, 110, 130, 140},
                 new java.awt.Color(12, 74, 110), new java.awt.Color(186, 230, 253), new java.awt.Color(240, 249, 255)
             );
@@ -1338,7 +1347,7 @@ private void sendDatePrompt(String from) {
             java.sql.Date sqlDate = java.sql.Date.valueOf(java.time.LocalDate.parse(dateStr));
             jdbcTemplate.update(
                 "INSERT INTO spray_logs (applied_date, chemical_name, dose, target_pest, cost_inr) VALUES (?, ?, ?, ?, ?)",
-                sqlDate, draft.product(), draft.dosage(), draft.category()
+                sqlDate, draft.product(), draft.dosage(), draft.category(), 0.0
             );
         } catch (Exception ex) {
             log.warn("spray_logs insert fallback ({}): {}", draft.category(), ex.getMessage());
@@ -1413,10 +1422,11 @@ private void sendDatePrompt(String from) {
         }
         byte[] png;
         try {
+            boolean isTe = "te".equalsIgnoreCase(getLang(from));
             png = tableImageService.renderTablePng(
-                "Spray History (210 Trees, Ampapuram)",
-                List.of("Date", "Type", "Product & Dose"),
-                rows,
+                formatPlotTitle(isTe ? "పిచికారీ చరిత్ర" : "Spray History", from),
+                isTe ? List.of("తేదీ", "రకం", "మందు & మోతాదు") : List.of("Date", "Type", "Product & Dose"),
+                localizeRowsTe(rows, isTe),
                 new int[]{140, 150, 280},
                 new java.awt.Color(146, 64, 14), new java.awt.Color(254, 215, 170), new java.awt.Color(255, 247, 237)
             );
@@ -1443,7 +1453,7 @@ private void sendDatePrompt(String from) {
                 "SELECT COALESCE(TO_CHAR(applied_date, 'YYYY-MM-DD'), '-') AS d, "
                     + "COALESCE(fertilizer_type, '-') AS item, "
                     + "COALESCE(CAST(total_kg AS TEXT), '-') || ' kg' AS qty "
-                    + "FROM fertilizer_logs ORDER BY applied_date DESC, id DESC LIMIT 10"
+                    + "FROM fertilizer_logs ORDER BY applied_date DESC, id DESC LIMIT 5"
             );
             for (var r : dbRows) {
                 fertRows.add(java.util.List.of(
@@ -1462,7 +1472,7 @@ private void sendDatePrompt(String from) {
                 "SELECT COALESCE(TO_CHAR(irrigated_date, 'YYYY-MM-DD'), '-') AS d, "
                     + "COALESCE(source, '-') AS src, "
                     + "COALESCE(TO_CHAR(next_due_date, 'YYYY-MM-DD'), '-') AS due "
-                    + "FROM irrigation_logs ORDER BY irrigated_date DESC, id DESC LIMIT 10"
+                    + "FROM irrigation_logs ORDER BY irrigated_date DESC, id DESC LIMIT 5"
             );
             for (var r : dbRows) {
                 irrRows.add(java.util.List.of(
@@ -1482,7 +1492,7 @@ private void sendDatePrompt(String from) {
                     + "COALESCE(target_pest, '-') AS pest, "
                     + "COALESCE(chemical_name, '-') || ' (' || COALESCE(dose, '-') || ')' AS prod, "
                     + "COALESCE(cost_inr, 0) AS cost_inr "
-                    + "FROM spray_logs ORDER BY applied_date DESC, id DESC LIMIT 10"
+                    + "FROM spray_logs ORDER BY applied_date DESC, id DESC LIMIT 5"
             );
             for (var r : dbRows) {
                 double cost = r.get("cost_inr") instanceof Number n ? n.doubleValue() : 0.0;
@@ -1496,19 +1506,43 @@ private void sendDatePrompt(String from) {
         } catch (Exception ex) {
             log.warn("all_logs spray query fallback: {}", ex.getMessage());
         }
-        if (sprayRows.isEmpty()) sprayRows.add(java.util.List.of("-", "No entries", "-", "-"));
+        Farmer farmer = farmerRepository.findByWaPhone(from).orElse(null);
+        FarmPlot plot = (farmer != null)
+            ? farmPlotRepository.findTopByFarmerIdOrderByIdDesc(farmer.getId()).orElse(null)
+            : null;
+        String farmerLang = getLang(from);
+        if (farmerLang == null || farmerLang.isBlank()) {
+            farmerLang = (farmer != null && farmer.getPreferredLang() != null)
+                ? farmer.getPreferredLang().trim().toLowerCase()
+                : "en";
+        } else {
+            farmerLang = farmerLang.trim().toLowerCase();
+        }
+        boolean isTe = farmerLang.startsWith("te");
+
+        if (sprayRows.isEmpty()) sprayRows.add(java.util.List.of("-", isTe ? "నమోదులు లేవు" : "No entries", "-", "-"));
+
+        if (fertRows.size() > 5) fertRows = new java.util.ArrayList<>(fertRows.subList(0, 5));
+        if (irrRows.size() > 5) irrRows = new java.util.ArrayList<>(irrRows.subList(0, 5));
+        if (sprayRows.size() > 5) sprayRows = new java.util.ArrayList<>(sprayRows.subList(0, 5));
 
         try {
             byte[] fertPng = tableImageService.renderTablePng(
-                "Fertilizer History (210 Trees, Ampapuram)", List.of("Date", "Item", "Qty"), fertRows, new int[]{130, 270, 170},
+                formatPlotTitle(isTe ? "ఎరువుల చరిత్ర" : "Fertilizer History", from),
+                isTe ? List.of("తేదీ", "రకం", "పరిమాణం") : List.of("Date", "Item", "Qty"),
+                localizeRowsTe(fertRows, isTe), new int[]{130, 270, 170},
                 new java.awt.Color(27, 94, 32), new java.awt.Color(220, 237, 200), new java.awt.Color(241, 248, 233)
             );
             byte[] irrPng = tableImageService.renderTablePng(
-                "Irrigation History (210 Trees, Ampapuram)", List.of("Date", "Source", "Next Due"), irrRows, new int[]{130, 230, 210},
+                formatPlotTitle(isTe ? "నీటిపారుదల చరిత్ర" : "Irrigation History", from),
+                isTe ? List.of("తేదీ", "వనరు", "తదుపరి తేదీ") : List.of("Date", "Source", "Next Due"),
+                localizeRowsTe(irrRows, isTe), new int[]{130, 230, 210},
                 new java.awt.Color(12, 74, 110), new java.awt.Color(186, 230, 253), new java.awt.Color(240, 249, 255)
             );
             byte[] sprayPng = tableImageService.renderTablePng(
-                "Spray History (210 Trees, Ampapuram)", List.of("Date", "Type", "Product & Dose", "Cost"), sprayRows, new int[]{120, 120, 220, 110},
+                formatPlotTitle(isTe ? "పిచికారీ చరిత్ర" : "Spray History", from),
+                isTe ? List.of("తేదీ", "రకం", "మందు & మోతాదు", "ఖర్చు") : List.of("Date", "Type", "Product & Dose", "Cost"),
+                localizeRowsTe(sprayRows, isTe), new int[]{120, 120, 220, 110},
                 new java.awt.Color(146, 64, 14), new java.awt.Color(254, 215, 170), new java.awt.Color(255, 247, 237)
             );
 
@@ -1516,9 +1550,54 @@ private void sendDatePrompt(String from) {
             java.awt.image.BufferedImage imgIrr = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(irrPng));
             java.awt.image.BufferedImage imgSpray = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(sprayPng));
 
+            String farmerName = (farmer != null && farmer.getFullName() != null && !farmer.getFullName().isBlank())
+                ? farmer.getFullName().trim() : "-";
+            String farmerPhone = (farmer != null && farmer.getWaPhone() != null && !farmer.getWaPhone().isBlank())
+                ? farmer.getWaPhone().trim() : from;
+            String farmerAddr = (farmer != null && farmer.getAddress() != null && !farmer.getAddress().isBlank())
+                ? farmer.getAddress().trim() : "-";
+            String farmerPin = (farmer != null && farmer.getPincode() != null && !farmer.getPincode().isBlank())
+                ? farmer.getPincode().trim() : "-";
+            String plotSummary = (plot != null)
+                ? (plot.getPlotName() + " (" + plot.getPlantCount() + " plants)")
+                : "-";
+            String farmerIdStr = (farmer != null) ? String.valueOf(farmer.getId()) : "-";
+
+            String headingFarmName = (plot != null && plot.getPlotName() != null && !plot.getPlotName().isBlank())
+                ? plot.getPlotName().trim()
+                : (isTe ? "తోట చరిత్ర" : "Farm History");
+            String headingDetails = String.join(", ",
+                java.util.stream.Stream.of(farmerName, farmerAddr, farmerPin)
+                    .filter(val -> val != null && !val.isBlank() && !val.equals("-"))
+                    .toList()
+            );
+
+            int bannerWidth = Math.max(570, Math.max(imgFert.getWidth(), Math.max(imgIrr.getWidth(), imgSpray.getWidth())));
+            int bannerHeight = 112;
+            java.awt.image.BufferedImage imgFarmer = new java.awt.image.BufferedImage(
+                bannerWidth, bannerHeight, java.awt.image.BufferedImage.TYPE_INT_ARGB
+            );
+            java.awt.Graphics2D fg = imgFarmer.createGraphics();
+            fg.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING, java.awt.RenderingHints.VALUE_ANTIALIAS_ON);
+            fg.setRenderingHint(java.awt.RenderingHints.KEY_TEXT_ANTIALIASING, java.awt.RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+            fg.setColor(new java.awt.Color(20, 83, 45));
+            fg.fillRoundRect(0, 0, bannerWidth, bannerHeight, 14, 14);
+
+            // Big font for Farm Name
+            fg.setColor(new java.awt.Color(240, 253, 244));
+            com.farm.oilpalm.service.TableImageService.drawMixedString(fg, headingFarmName, 20, 50, java.awt.Font.BOLD, 34);
+
+            // Smaller heading below for Farmer Name, Address, Pincode
+            fg.setColor(new java.awt.Color(187, 247, 208));
+            com.farm.oilpalm.service.TableImageService.drawMixedString(fg, headingDetails, 20, 86, java.awt.Font.PLAIN, 18);
+            fg.dispose();
+
             int gap = 20;
-            int width = Math.max(imgFert.getWidth(), Math.max(imgIrr.getWidth(), imgSpray.getWidth()));
-            int height = imgFert.getHeight() + imgIrr.getHeight() + imgSpray.getHeight() + (gap * 2);
+            int width = Math.max(
+                imgFarmer.getWidth(),
+                Math.max(imgFert.getWidth(), Math.max(imgIrr.getWidth(), imgSpray.getWidth()))
+            );
+            int height = imgFarmer.getHeight() + imgFert.getHeight() + imgIrr.getHeight() + imgSpray.getHeight() + (gap * 3);
 
             java.awt.image.BufferedImage canvas = new java.awt.image.BufferedImage(width, height, java.awt.image.BufferedImage.TYPE_INT_ARGB);
             java.awt.Graphics2D g = canvas.createGraphics();
@@ -1526,6 +1605,9 @@ private void sendDatePrompt(String from) {
             g.fillRect(0, 0, width, height);
 
             int y = 0;
+            g.drawImage(imgFarmer, 0, y, null);
+            y += imgFarmer.getHeight() + gap;
+
             g.drawImage(imgFert, 0, y, null);
             y += imgFert.getHeight() + gap;
 
@@ -1549,6 +1631,22 @@ private void sendDatePrompt(String from) {
         HarvestDraft withRate(double r) { return new HarvestDraft(step, weightTons, r, date); }
         HarvestDraft withDate(String d) { return new HarvestDraft(step, weightTons, ratePerTon, d); }
         HarvestDraft withStep(String s) { return new HarvestDraft(s, weightTons, ratePerTon, date); }
+    }
+
+    private String formatPlotTitle(String baseTitle, String phone) {
+        Farmer farmer = farmerRepository.findByWaPhone(phone).orElse(null);
+        FarmPlot plot = (farmer != null)
+            ? farmPlotRepository.findTopByFarmerIdOrderByIdDesc(farmer.getId()).orElse(null)
+            : null;
+        if (plot == null) {
+            return baseTitle;
+        }
+        String name = (plot.getPlotName() != null && !plot.getPlotName().isBlank())
+            ? plot.getPlotName().trim() : "Plot";
+        int trees = Math.max(0, plot.getPlantCount());
+        return trees > 0
+            ? String.format("%s (%d Trees, %s)", baseTitle, trees, name)
+            : String.format("%s (%s)", baseTitle, name);
     }
 
     private void startHarvestLog(String from) {
@@ -1721,18 +1819,67 @@ private void sendDatePrompt(String from) {
             if (rows.isEmpty()) {
                 rows = List.of(List.of("-", "No entries", "-", "-"));
             }
+            boolean isTe = "te".equalsIgnoreCase(getLang(to));
             byte[] png = tableImageService.renderTablePng(
-                "Harvest History (210 Trees, Ampapuram)",
-                List.of("Date", "Weight (T)", "Rate/T", "Revenue (Rs.)"),
-                rows,
+                formatPlotTitle(isTe ? "దిగుబడి చరిత్ర" : "Harvest History", to),
+                isTe ? List.of("తేదీ", "బరువు (ట)", "ధర/ట", "ఆదాయం (రూ.)") : List.of("Date", "Weight (T)", "Rate/T", "Revenue (Rs.)"),
+                localizeRowsTe(rows, isTe),
                 new int[]{140, 120, 120, 160},
                 new java.awt.Color(27, 94, 32), new java.awt.Color(220, 237, 200), new java.awt.Color(241, 248, 233)
             );
-            whatsAppClient.uploadAndSendPng(to, png, "harvest_history.png", "🌴 Harvest History (210 Trees, Ampapuram)");
+            whatsAppClient.uploadAndSendPng(to, png, "harvest_history.png", "🌴 " + formatPlotTitle("Harvest History", to));
         } catch (Exception ex) {
             log.warn("Failed to render harvest history PNG: {}", ex.getMessage());
             whatsAppClient.sendText(to, "⚠️ Could not load Harvest History right now.");
         }
+    }
+
+
+    private List<List<String>> localizeRowsTe(List<List<String>> rows, boolean isTe) {
+        if (!isTe || rows == null) return rows;
+        java.util.List<List<String>> out = new java.util.ArrayList<>(rows.size());
+        for (List<String> row : rows) {
+            java.util.List<String> r = new java.util.ArrayList<>(row.size());
+            for (String cell : row) {
+                r.add(localizeCellTe(cell));
+            }
+            out.add(r);
+        }
+        return out;
+    }
+
+    private String localizeCellTe(String cell) {
+        if (cell == null || cell.isBlank() || cell.equals("-")) return cell;
+        String s = cell;
+        s = s.replace("No entries", "నమోదులు లేవు");
+        s = s.replace("No data", "డేటా లేదు");
+        s = s.replace("plants", "మొక్కలు");
+        s = s.replace("Rs.", "రూ.");
+        s = s.replace("hrs", "గం.");
+        // Common fertilizers
+        s = s.replace("Single Super Phosphate", "సింగిల్ సూపర్ ఫాస్ఫేట్");
+        s = s.replace("SSP", "ఎస్.ఎస్.పి (SSP)");
+        s = s.replace("DAP", "డి.ఎ.పి (DAP)");
+        s = s.replace("MOP", "ఎం.ఓ.పి (MOP)");
+        s = s.replace("Urea", "యూరియా");
+        s = s.replace("Potash", "పొటాష్");
+        s = s.replace("Boron", "బోరాన్");
+        s = s.replace("Magnesium", "మెగ్నీషియం");
+        s = s.replace("Zinc", "జింక్");
+        // Common irrigation sources/methods
+        s = s.replace("Drip", "డ్రిప్");
+        s = s.replace("Borewell", "బోర్‌వెల్");
+        s = s.replace("Canal", "కాలువ");
+        s = s.replace("Flood", "వరద నీరు");
+        s = s.replace("Sprinkler", "స్ప్రింక్లర్");
+        s = s.replace("Rain", "వర్షం");
+        // Common spray types
+        s = s.replace("Insecticide", "పురుగుమందు");
+        s = s.replace("Fungicide", "శిలీంధ్రనాశిని");
+        s = s.replace("Herbicide", "కలుపుమందు");
+        s = s.replace("Pesticide", "పురుగుమందు");
+        s = s.replace("Neem Oil", "వేప నూనె");
+        return s;
     }
 
 }
