@@ -7,8 +7,13 @@ import com.farm.oilpalm.service.TableImageService;
 import com.farm.oilpalm.service.WhatsAppClient;
 import com.farm.oilpalm.service.WhatsAppClient.ButtonOption;
 import com.farm.oilpalm.service.WhatsAppMenuBuilder;
+import com.farm.oilpalm.onboarding.Farmer;
+import com.farm.oilpalm.onboarding.FarmerRepository;
+import com.farm.oilpalm.onboarding.InboundMessage;
+import com.farm.oilpalm.onboarding.RegistrationService;
 import com.farm.oilpalm.service.MessageService;
 import com.fasterxml.jackson.databind.JsonNode;
+import java.util.Collections;
 import java.sql.Date;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
@@ -61,6 +66,15 @@ public class WhatsAppWebhookController {
     private final TableImageService tableImageService;
     private final FarmLedgerService farmLedgerService;
     private final JdbcTemplate jdbcTemplate;
+    private final FarmerRepository farmerRepository;
+    private final RegistrationService registrationService;
+    private final Map<String, Boolean> seenMessageIds = Collections.synchronizedMap(
+            new LinkedHashMap<>(1024, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                    return size() > 10000;
+                }
+            });
 
     public WhatsAppWebhookController(
             WhatsAppClient whatsAppClient,
@@ -68,13 +82,17 @@ public class WhatsAppWebhookController {
             TableImageService tableImageService,
             FarmLedgerService farmLedgerService,
             JdbcTemplate jdbcTemplate,
-            MessageService messageService) {
+            MessageService messageService,
+            FarmerRepository farmerRepository,
+            RegistrationService registrationService) {
         this.whatsAppClient = whatsAppClient;
         this.menuBuilder = menuBuilder;
         this.messageService = messageService;
         this.tableImageService = tableImageService;
         this.farmLedgerService = farmLedgerService;
         this.jdbcTemplate = jdbcTemplate;
+        this.farmerRepository = farmerRepository;
+        this.registrationService = registrationService;
     }
 
     @GetMapping
@@ -96,6 +114,42 @@ public class WhatsAppWebhookController {
                 return ResponseEntity.ok("EVENT_RECEIVED");
             }
             JsonNode msg = messages.get(0);
+            String regFrom = msg.path("from").asText("");
+            String regMsgId = msg.path("id").asText("");
+            String regType = msg.path("type").asText("");
+            String text = "";
+            String buttonId = null;
+            if ("text".equals(regType)) {
+                text = msg.path("text").path("body").asText("").trim();
+            } else if ("interactive".equals(regType)) {
+                JsonNode interactive = msg.path("interactive");
+                String iType = interactive.path("type").asText("");
+                if ("button_reply".equals(iType)) {
+                    buttonId = interactive.path("button_reply").path("id").asText(null);
+                    text = interactive.path("button_reply").path("title").asText("");
+                } else if ("list_reply".equals(iType)) {
+                    text = interactive.path("list_reply").path("id").asText("");
+                }
+            }
+            if (!regMsgId.isBlank() && seenMessageIds.putIfAbsent(regMsgId, Boolean.TRUE) != null) {
+                return ResponseEntity.ok("EVENT_RECEIVED");
+            }
+            if (!regFrom.isBlank()) {
+                String lang = getLang(regFrom);
+                var existingFarmer = farmerRepository.findByWaPhone(regFrom);
+                if (existingFarmer.isEmpty()) {
+                    registrationService.createDraftFarmer(regFrom, lang);
+                    return ResponseEntity.ok("EVENT_RECEIVED");
+                }
+                Farmer farmer = existingFarmer.get();
+                if (!farmer.isRegCompleted()) {
+                    registrationService.handleOnboardingStep(
+                        farmer,
+                        new InboundMessage(regMsgId, regFrom, text, buttonId, lang)
+                    );
+                    return ResponseEntity.ok("EVENT_RECEIVED");
+                }
+            }
             String from = msg.path("from").asText();
             String type = msg.path("type").asText();
 
