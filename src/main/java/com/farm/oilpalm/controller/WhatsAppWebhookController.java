@@ -277,8 +277,13 @@ public class WhatsAppWebhookController {
             }
             case "WATER_VIEW_FULL_TABLE" -> sendIrrigationTablePng(from);
             case "LANG_MENU" -> sendLanguagePrompt(from);
-            case "LANG_EN" -> { setLang(from, "en"); whatsAppClient.sendText(from, msg(from, "msg.lang.set.en")); whatsAppClient.sendRawPayload(menuBuilder.buildMainMenuList(from, getLang(from))); }
-            case "LANG_TE" -> { setLang(from, "te"); whatsAppClient.sendText(from, "\u0c2d\u0c3e\u0c37 \u0c24\u0c46\u0c32\u0c41\u0c17\u0c41\u0c17\u0c3e \u0c2e\u0c3e\u0c30\u0c4d\u0c1a\u0c2c\u0c21\u0c3f\u0c02\u0c26\u0c3f."); whatsAppClient.sendRawPayload(menuBuilder.buildMainMenuList(from, getLang(from))); }
+            case "LANG_EN" -> { setLang(from, "en"); persistPreferredLang(from, "en"); whatsAppClient.sendText(from, msg(from, "msg.lang.set.en")); whatsAppClient.sendRawPayload(menuBuilder.buildMainMenuList(from, getLang(from))); }
+            case "PNL_SUMMARY" -> { sendSeasonalPnlSummaryPng(from); }
+            case "PNL_30D" -> { var t = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Kolkata")); sendSeasonalPnlSummaryPng(from, t.minusDays(30), t, "30D"); }
+            case "PNL_60D" -> { var t = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Kolkata")); sendSeasonalPnlSummaryPng(from, t.minusDays(60), t, "60D"); }
+            case "PNL_90D" -> { var t = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Kolkata")); sendSeasonalPnlSummaryPng(from, t.minusDays(90), t, "90D"); }
+            case "PNL_RANGE" -> { pendingPnlRange.put(from, Boolean.TRUE); whatsAppClient.sendText(from, tr(from, "📅 Send date range as YYYY-MM-DD to YYYY-MM-DD (e.g. 2026-07-01 to 2026-12-31).", "📅 తేదీ పరిధిని YYYY-MM-DD to YYYY-MM-DD రూపంలో పంపండి (ఉదా: 2026-07-01 to 2026-12-31).")); }
+            case "LANG_TE" -> { setLang(from, "te"); persistPreferredLang(from, "te"); whatsAppClient.sendText(from, "\u0c2d\u0c3e\u0c37 \u0c24\u0c46\u0c32\u0c41\u0c17\u0c41\u0c17\u0c3e \u0c2e\u0c3e\u0c30\u0c4d\u0c1a\u0c2c\u0c21\u0c3f\u0c02\u0c26\u0c3f."); whatsAppClient.sendRawPayload(menuBuilder.buildMainMenuList(from, getLang(from))); }
             case "WATER_CANCEL" -> { clearSession(from); waterDraftStep.remove(from); pendingWaterHours.remove(from); sendCancelledAndMenu(from, tr(from, msg(from, "msg.water.cancelled"), "❌ నీటిపారుదల నమోదు రద్దు చేయబడింది.")); }
             case "WATER_SKIP" -> sendWaterConfirmPrompt(from, 0.0);
             default -> handleSelection(from, id);
@@ -286,6 +291,30 @@ public class WhatsAppWebhookController {
     }
 
     private void handleText(String from, String text) {
+        if (Boolean.TRUE.equals(pendingPnlRange.get(from)) && text != null) {
+            String trimmed = text.trim();
+            java.util.regex.Matcher mIso = java.util.regex.Pattern
+                .compile("(\\d{4}-\\d{2}-\\d{2})\\s*(?:to|\\.\\.|~|–|—|,)\\s*(\\d{4}-\\d{2}-\\d{2})")
+                .matcher(trimmed);
+            java.util.regex.Matcher mDMY = java.util.regex.Pattern
+                .compile("(\\d{2}/\\d{2}/\\d{4})\\s*(?:to|\\.\\.|~|–|—|,|-)\\s*(\\d{2}/\\d{2}/\\d{4})")
+                .matcher(trimmed);
+            java.time.LocalDate d1 = null, d2 = null;
+            if (mIso.find()) {
+                d1 = java.time.LocalDate.parse(mIso.group(1));
+                d2 = java.time.LocalDate.parse(mIso.group(2));
+            } else if (mDMY.find()) {
+                var fmt = java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy");
+                d1 = java.time.LocalDate.parse(mDMY.group(1), fmt);
+                d2 = java.time.LocalDate.parse(mDMY.group(2), fmt);
+            }
+            if (d1 != null && d2 != null) {
+                pendingPnlRange.remove(from);
+                if (d2.isBefore(d1)) { var tmp = d1; d1 = d2; d2 = tmp; }
+                sendSeasonalPnlSummaryPng(from, d1, d2, d1 + ".." + d2);
+                return;
+            }
+        }
         String lower = text.toLowerCase();
         if (lower.equals("lang") || lower.equals("language") || lower.equals("\u0c2d\u0c3e\u0c37")) { sendLanguagePrompt(from); return; }
         if (lower.equals("hi") || lower.equals("hello") || lower.equals("start")) { sendLanguagePrompt(from); return; }
@@ -423,6 +452,7 @@ public class WhatsAppWebhookController {
                 whatsAppClient.uploadAndSendPng(from, png, "expense_ledger.png", "💰 Fertilizer Expense Ledger (Rate Card Calc)");
             }
 
+            case "MENU_PNL_SUMMARY" -> sendSeasonalPnlSummaryPng(from);
             case "MENU_HARVEST" -> {
                 var obsList = fieldObservationRepository.findByFarmIdOrderByObservedDateDesc(DEFAULT_FARM_ID);
                 var harvestObs = obsList.stream()
@@ -1166,6 +1196,7 @@ private void sendDatePrompt(String from) {
     }
 
     private final java.util.Map<String, String> pendingSprayCategory = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Map<String, Boolean> pendingPnlRange = new java.util.concurrent.ConcurrentHashMap<>();
 
     private void startSprayForm(String from, String category) {
         pendingSprayCategory.put(from, category);
@@ -1347,7 +1378,7 @@ private void sendDatePrompt(String from) {
             java.sql.Date sqlDate = java.sql.Date.valueOf(java.time.LocalDate.parse(dateStr));
             jdbcTemplate.update(
                 "INSERT INTO spray_logs (applied_date, chemical_name, dose, target_pest, cost_inr) VALUES (?, ?, ?, ?, ?)",
-                sqlDate, draft.product(), draft.dosage(), draft.category(), 0.0
+                sqlDate, draft.product(), draft.dosage(), draft.category(), draft.expenseInr()
             );
         } catch (Exception ex) {
             log.warn("spray_logs insert fallback ({}): {}", draft.category(), ex.getMessage());
@@ -1358,7 +1389,7 @@ private void sendDatePrompt(String from) {
                 + "• *Type:* " + draft.category() + "\n"
                 + "• *Product:* " + draft.product() + "\n"
                 + "• *Dosage:* " + draft.dosage() + "\n"
-                + "• *Expense:* Rs. " + String.format("%.0f", draft.expenseInr() != null ? draft.expenseInr() : 0.0) + "\n"
+                + "• *Expense:* " + (draft.expenseInr() != null ? "Rs. " + String.format("%.0f", draft.expenseInr()) : tr(from, "Not recorded", "నమోదు కాలేదు")) + "\n"
                 + "• *Date:* " + dateStr
         );
         sendSavedAndMenu(from, tr(from, msg(from, "msg.spray.saved"), "✅ పిచికారీ నమోదు సేవ్ చేయబడింది."));
@@ -1827,10 +1858,10 @@ private void sendDatePrompt(String from) {
                 new int[]{140, 120, 120, 160},
                 new java.awt.Color(27, 94, 32), new java.awt.Color(220, 237, 200), new java.awt.Color(241, 248, 233)
             );
-            whatsAppClient.uploadAndSendPng(to, png, "harvest_history.png", "🌴 " + formatPlotTitle("Harvest History", to));
+            whatsAppClient.uploadAndSendPng(to, png, "harvest_history.png", "🌴 " + formatPlotTitle(isTe ? "దిగుబడి చరిత్ర" : "Harvest History", to));
         } catch (Exception ex) {
             log.warn("Failed to render harvest history PNG: {}", ex.getMessage());
-            whatsAppClient.sendText(to, "⚠️ Could not load Harvest History right now.");
+            whatsAppClient.sendText(to, tr(to, "⚠️ Could not load Harvest History right now.", "⚠️ ప్రస్తుతం దిగుబడి చరిత్రను లోడ్ చేయలేకపోయాము."));
         }
     }
 
@@ -1848,38 +1879,186 @@ private void sendDatePrompt(String from) {
         return out;
     }
 
-    private String localizeCellTe(String cell) {
-        if (cell == null || cell.isBlank() || cell.equals("-")) return cell;
-        String s = cell;
-        s = s.replace("No entries", "నమోదులు లేవు");
-        s = s.replace("No data", "డేటా లేదు");
-        s = s.replace("plants", "మొక్కలు");
-        s = s.replace("Rs.", "రూ.");
-        s = s.replace("hrs", "గం.");
-        // Common fertilizers
-        s = s.replace("Single Super Phosphate", "సింగిల్ సూపర్ ఫాస్ఫేట్");
-        s = s.replace("SSP", "ఎస్.ఎస్.పి (SSP)");
-        s = s.replace("DAP", "డి.ఎ.పి (DAP)");
-        s = s.replace("MOP", "ఎం.ఓ.పి (MOP)");
-        s = s.replace("Urea", "యూరియా");
-        s = s.replace("Potash", "పొటాష్");
-        s = s.replace("Boron", "బోరాన్");
-        s = s.replace("Magnesium", "మెగ్నీషియం");
-        s = s.replace("Zinc", "జింక్");
-        // Common irrigation sources/methods
-        s = s.replace("Drip", "డ్రిప్");
-        s = s.replace("Borewell", "బోర్‌వెల్");
-        s = s.replace("Canal", "కాలువ");
-        s = s.replace("Flood", "వరద నీరు");
-        s = s.replace("Sprinkler", "స్ప్రింక్లర్");
-        s = s.replace("Rain", "వర్షం");
-        // Common spray types
-        s = s.replace("Insecticide", "పురుగుమందు");
-        s = s.replace("Fungicide", "శిలీంధ్రనాశిని");
-        s = s.replace("Herbicide", "కలుపుమందు");
-        s = s.replace("Pesticide", "పురుగుమందు");
-        s = s.replace("Neem Oil", "వేప నూనె");
-        return s;
+    private static final java.util.Map<String, String> TE_PHRASE_MAP;
+    private static final java.util.regex.Pattern TE_PHRASE_PATTERN;
+
+    static {
+        java.util.List<String[]> phrases = java.util.List.of(
+            new String[]{"Harvest Revenue & Summary", "దిగుబడి ఆదాయం & సారాంశం"},
+            new String[]{"Single Super Phosphate", "సింగిల్ సూపర్ ఫాస్ఫేట్"},
+            new String[]{"Insecticide", "పురుగుమందు"},
+            new String[]{"No entries", "నమోదులు లేవు"},
+            new String[]{"Sprinkler", "స్ప్రింక్లర్"},
+            new String[]{"Fungicide", "శిలీంధ్రనాశిని"},
+            new String[]{"Herbicide", "కలుపుమందు"},
+            new String[]{"Pesticide", "పురుగుమందు"},
+            new String[]{"Magnesium", "మెగ్నీషియం"},
+            new String[]{"Borewell", "బోర్‌వెల్"},
+            new String[]{"Neem Oil", "వేప నూనె"},
+            new String[]{"No data", "డేటా లేదు"},
+            new String[]{"plants", "మొక్కలు"},
+            new String[]{"Potash", "పొటాష్"},
+            new String[]{"Boron", "బోరాన్"},
+            new String[]{"Flood", "వరద నీరు"},
+            new String[]{"Canal", "కాలువ"},
+            new String[]{"Urea", "యూరియా"},
+            new String[]{"Zinc", "జింక్"},
+            new String[]{"Drip", "డ్రిప్"},
+            new String[]{"Rain", "వర్షం"},
+            new String[]{"SSP", "ఎస్.ఎస్.పి (SSP)"},
+            new String[]{"DAP", "డి.ఎ.పి (DAP)"},
+            new String[]{"MOP", "ఎం.ఓ.పి (MOP)"},
+            new String[]{"hrs", "గం."},
+            new String[]{"Rs.", "రూ."}
+        );
+        TE_PHRASE_MAP = new java.util.HashMap<>();
+        StringBuilder regex = new StringBuilder();
+        for (String[] pair : phrases) {
+            TE_PHRASE_MAP.put(pair[0].toLowerCase(java.util.Locale.ROOT), pair[1]);
+            if (regex.length() > 0) regex.append('|');
+            String escaped = java.util.regex.Pattern.quote(pair[0]);
+            if (pair[0].endsWith(".")) {
+                regex.append("(?<!\\w)").append(escaped);
+            } else {
+                regex.append("\\b").append(escaped).append("\\b");
+            }
+        }
+        TE_PHRASE_PATTERN = java.util.regex.Pattern.compile(
+            regex.toString(), java.util.regex.Pattern.CASE_INSENSITIVE
+        );
     }
 
+    static String localizeCellTe(String cell) {
+        if (cell == null || cell.isBlank() || cell.equals("-")) return cell;
+        java.util.regex.Matcher m = TE_PHRASE_PATTERN.matcher(cell);
+        StringBuilder sb = new StringBuilder();
+        while (m.find()) {
+            String replacement = TE_PHRASE_MAP.getOrDefault(
+                m.group().toLowerCase(java.util.Locale.ROOT), m.group()
+            );
+            m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(replacement));
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+
+    private void persistPreferredLang(String waPhone, String lang) {
+        if (waPhone == null || waPhone.isBlank() || lang == null || lang.isBlank()) return;
+        try {
+            farmerRepository.findByWaPhone(waPhone).ifPresent(farmer -> {
+                farmer.setPreferredLang(lang);
+                farmerRepository.save(farmer);
+            });
+        } catch (Exception ex) {
+            log.warn("Failed to persist preferred_lang={} for {}: {}", lang, waPhone, ex.getMessage());
+        }
+    }
+
+
+    private void sendSeasonalPnlSummaryPng(String to) {
+        java.time.LocalDate today = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Kolkata"));
+        sendSeasonalPnlSummaryPng(to, today.minusDays(90), today, "90D");
+    }
+
+    private void sendSeasonalPnlSummaryPng(String to, java.time.LocalDate startDate, java.time.LocalDate endDate, String label) {
+        try {
+            boolean isTe = "te".equalsIgnoreCase(getLang(to));
+            java.sql.Date sqlStart = java.sql.Date.valueOf(startDate);
+            java.sql.Date sqlEnd = java.sql.Date.valueOf(endDate);
+
+            // 1. Harvest revenue from field_observations
+            var obsList = fieldObservationRepository.findByFarmIdOrderByObservedDateDesc(DEFAULT_FARM_ID);
+            double harvestTons = 0.0;
+            double harvestRevenue = 0.0;
+            for (var o : obsList) {
+                if (!"HARVEST".equalsIgnoreCase(o.getObservationType()) || o.getHarvestTons() == null) continue;
+                if (o.getObservedDate() != null && (o.getObservedDate().isBefore(startDate) || o.getObservedDate().isAfter(endDate))) continue;
+                double rate = 0.0;
+                if (o.getRawInput() != null && o.getRawInput().startsWith("rate=")) {
+                    try {
+                        rate = Double.parseDouble(o.getRawInput().substring(5).split(",")[0].trim());
+                    } catch (Exception ignored) {}
+                }
+                harvestTons += o.getHarvestTons();
+                harvestRevenue += o.getHarvestTons() * rate;
+            }
+
+            // 2. Fertilizer spend from fertilizer_logs.cost_inr
+            double fertSpend = 0.0;
+            try {
+                Double sum = jdbcTemplate.queryForObject(
+                    "SELECT COALESCE(SUM(cost_inr), 0) FROM fertilizer_logs WHERE farm_id = ? AND applied_date BETWEEN ? AND ?",
+                    Double.class,
+                    DEFAULT_FARM_ID,
+                    sqlStart,
+                    sqlEnd
+                );
+                if (sum != null) fertSpend = sum;
+            } catch (Exception ex) {
+                log.warn("P&L fertilizer_logs sum fallback: {}", ex.getMessage());
+            }
+
+            // 3. Spray spend from spray_logs.cost_inr
+            double spraySpend = 0.0;
+            try {
+                Double sum = jdbcTemplate.queryForObject(
+                    "SELECT COALESCE(SUM(cost_inr), 0) FROM spray_logs WHERE applied_date BETWEEN ? AND ?",
+                    Double.class,
+                    sqlStart,
+                    sqlEnd
+                );
+                if (sum != null) spraySpend = sum;
+            } catch (Exception ex) {
+                log.warn("P&L spray_logs sum fallback: {}", ex.getMessage());
+            }
+
+            double totalExpenses = fertSpend + spraySpend;
+            double netMargin = harvestRevenue - totalExpenses;
+            String cur = isTe ? "రూ. " : "Rs. ";
+
+            List<List<String>> rows = List.of(
+                List.of(isTe ? "దిగుబడి బరువు" : "Harvest Weight", String.format(java.util.Locale.US, "%.2f T", harvestTons)),
+                List.of(isTe ? "మొత్తం దిగుబడి ఆదాయం" : "Total Harvest Revenue", cur + String.format(java.util.Locale.US, "%,.0f", harvestRevenue)),
+                List.of(isTe ? "ఎరువుల ఖర్చు" : "Fertilizer Spend", cur + String.format(java.util.Locale.US, "%,.0f", fertSpend)),
+                List.of(isTe ? "పిచికారీ ఖర్చు" : "Spray Spend", cur + String.format(java.util.Locale.US, "%,.0f", spraySpend)),
+                List.of(isTe ? "మొత్తం ఖర్చులు" : "Total Expenses", cur + String.format(java.util.Locale.US, "%,.0f", totalExpenses)),
+                List.of(isTe ? "నికర లాభం / మార్జిన్" : "Net Margin", cur + String.format(java.util.Locale.US, "%,.0f", netMargin))
+            );
+
+            String baseTitle = isTe
+                ? "లాభ నష్టాల సారాంశం (" + label + ")"
+                : "P&L Summary (" + label + ")";
+
+            byte[] png = tableImageService.renderTablePng(
+                formatPlotTitle(baseTitle, to),
+                isTe ? List.of("వివరం", "మొత్తం") : List.of("Item", "Amount"),
+                rows,
+                new int[]{310, 210},
+                new java.awt.Color(27, 94, 32),
+                new java.awt.Color(220, 237, 200),
+                new java.awt.Color(241, 248, 233)
+            );
+
+            whatsAppClient.uploadAndSendPng(
+                to, png, "pnl_summary.png", "📊 " + formatPlotTitle(baseTitle, to)
+            );
+
+            whatsAppClient.sendInteractiveButtons(
+                to,
+                isTe ? "మరిన్ని కాలపరిమితులు:" : "More P&L periods:",
+                List.of(
+                    new ButtonOption("PNL_30D", isTe ? "30 రోజులు" : "30 Days"),
+                    new ButtonOption("PNL_60D", isTe ? "60 రోజులు" : "60 Days"),
+                    new ButtonOption("PNL_RANGE", isTe ? "తేదీ పరిధి" : "Date Range")
+                )
+            );
+        } catch (Exception ex) {
+            log.warn("Failed to render P&L summary PNG: {}", ex.getMessage());
+            whatsAppClient.sendText(
+                to,
+                tr(to, "⚠️ Could not load P&L Summary right now.", "⚠️ ప్రస్తుతం లాభ నష్టాల సారాంశాన్ని లోడ్ చేయలేకపోయాము.")
+            );
+        }
+    }
 }
